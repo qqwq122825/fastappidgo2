@@ -637,6 +637,19 @@
              <div class="proxy-only"><div class="field"><label for="target-url">目标地址</label><input id="target-url" name="target_url" type="url" value="https://www.google.com/" required spellcheck="false"><p class="field-help">默认请求 Google 页面，返回码来自服务端经 SOCKS5 的真实 HTTP 响应。</p></div></div>
              <div class="verification-only" hidden><div class="field"><label for="accounts-file">账号文件</label><label class="file-drop" for="accounts-file"><strong>点击选择 .txt 文件</strong><span>每行：账号----密码</span></label><input id="accounts-file" class="file-input" type="file" accept=".txt,text/plain"><p class="field-help" id="accounts-file-note">文件条数不设业务上限；下方只预览前 10 条，完整文件仍会提交。</p></div><div class="field"><label for="accounts-input">账号列表 / 文件预览</label><textarea id="accounts-input" rows="7" placeholder="手动输入时每行一条；导入文件仅预览前 10 条" spellcheck="false" autocomplete="off"></textarea><p class="field-help">密码仅保存在当前 Go 任务内存中，不写入设备状态、结果或日志。</p></div></div>
              <div class="field-grid"><div class="field proxy-only"><label for="total">总请求数</label><input id="total" name="total" type="number" min="1" max="10000" step="1" value="1000" required inputmode="numeric"></div><div class="field"><label for="concurrency">并发数</label><input id="concurrency" name="concurrency" type="number" min="1" max="4000" step="1" value="1000" required inputmode="numeric"></div></div>
+@@ -48,10 +48,10 @@
+           <section class="panel execution" aria-labelledby="execution-title">
+             <div class="panel-heading"><div><p class="eyebrow">PROGRESS & RESULTS</p><h2 id="execution-title">进度与结果</h2></div><span class="run-badge" id="run-badge">未开始</span></div>
+             <div class="metrics">
+-              <div class="metric"><span class="metric-label">已完成</span><div><strong id="completed-count">0</strong><span class="metric-denominator" id="total-count">/ 0</span></div><span class="metric-footnote" id="completion-percent">等待新任务</span></div>
++              <div class="metric"><span class="metric-label">已结束（含取消）</span><div class="metric-total-values"><strong id="completed-count">0</strong><span class="metric-denominator" id="total-count">/ 0</span></div><span class="metric-footnote" id="completion-percent">等待新任务</span><span class="processed-note">已得到结果 <b id="processed-count">0</b> 条 · 不含取消</span></div>
+               <div class="metric success"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span id="success-title">成功</span></span><strong id="success-count">0</strong><span class="metric-footnote" id="success-description">HTTP 2xx，仅状态</span></div>
+               <div class="metric failure"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span id="failure-title">失败</span></span><strong id="failure-count">0</strong><span class="metric-footnote" id="failure-description">已用尽重试或不可重试</span></div>
+-              <div class="metric speed"><span class="metric-label">当前速度</span><strong id="hourly-speed">0</strong><span class="metric-footnote">条/小时 · 最近 5 秒</span></div>
++              <div class="metric speed"><span class="metric-label">当前结果速度</span><strong id="hourly-speed">采样中</strong><span class="metric-footnote" id="hourly-speed-note">至少需要 1 秒有效窗口；不是请求速率</span><span class="average-result-label" id="average-result-speed-label">平均结果速度（截至结束）</span><span class="average-result-value"><b id="average-result-speed">—</b> <small>结果条/小时</small></span></div>
+               <div class="metric active"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span id="active-title">正在访问</span></span><strong id="active-count">0</strong><span class="metric-footnote" id="queued-count">峰值 0 · 已取消 0</span></div>
+             </div>
+             <div class="verdict-grid verification-dashboard-only" hidden>
 @@ -62,8 +62,15 @@
                <div><span>不存在</span><strong id="verdict-missing">0</strong></div>
                <div><span>需要真机</span><strong id="verdict-mac">0</strong></div>
@@ -654,28 +667,57 @@
              <div class="device-strip" id="run-device-stats" hidden aria-label="本轮设备实时状态">
                <div class="device-available"><span><i aria-hidden="true"></i>当前可用</span><strong id="device-available">0</strong></div>
                <div><span>空闲</span><strong id="device-idle">0</strong></div>
-@@ -78,7 +85,7 @@
+@@ -72,13 +79,14 @@
+               <div><span>注册中</span><strong id="device-registering">0</strong></div>
+             </div>
+             <div class="phase-strip"><span id="phase-label">等待启动</span><span id="proxy-count">代理池 0 个 · 获取 0 次</span></div>
+-            <div class="progress-track" id="progress" role="progressbar" aria-label="任务完成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="progress-success" id="progress-success"></span><span class="progress-failure" id="progress-failure"></span><span class="progress-canceled" id="progress-canceled"></span></div>
++            <div class="progress-track" id="progress" role="progressbar" aria-label="任务结束进度（含取消）" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="progress-success" id="progress-success"></span><span class="progress-failure" id="progress-failure"></span><span class="progress-canceled" id="progress-canceled"></span></div>
+             <p class="field-help" id="completion-note">默认仅检查 HTTP 状态，不保证正文完整。</p>
+             <div class="execution-footer"><span id="run-summary" role="status" aria-live="polite">配置代理来源后，即可启动任务。</span><button id="cancel-button" class="button button-cancel" type="button" disabled>取消任务</button></div>
            </section>
  
            <section class="panel results" aria-labelledby="results-title">
 -            <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option></select><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
-+            <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option><option value="verdict:other">其他结果（按结论）</option></select><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
++            <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option><option value="verdict:other">其他结果（按结论）</option></select><button id="download-debug" class="button button-secondary" type="button" disabled aria-describedby="debug-export-note">下载脱敏诊断</button><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
++            <p class="debug-export-note" id="debug-export-note">仅记录本页面打开期间的聚合统计（最多 200 条）；不能补回历史请求/超时阶段，不包含逐账号协议日志或请求原文，不改变超时、换 IP 或重试策略。</p>
              <div class="table-scroll"><table><thead><tr><th scope="col" id="col-item">请求</th><th scope="col" id="col-status">状态</th><th scope="col">尝试</th><th scope="col">HTTP</th><th scope="col">耗时</th><th scope="col" id="col-resource">代理端点</th><th scope="col">错误 / 说明</th></tr></thead><tbody id="task-body"></tbody></table><div class="empty-state" id="empty-state"><div class="empty-icon" aria-hidden="true"><span></span><span></span><span></span></div><h3>等待第一次运行</h3><p>填写代理来源并开始执行，真实请求会出现在这里。</p></div></div>
              <div class="pagination"><span id="page-description">每页 50 条</span><div><button id="previous-page" class="page-button" type="button" disabled aria-label="上一页">上一页</button><span id="page-number">0 / 0</span><button id="next-page" class="page-button" type="button" disabled aria-label="下一页">下一页</button></div></div>
            </section>
 --- a/internal/server/web/app.js
 +++ b/internal/server/web/app.js
-@@ -15,6 +15,7 @@
+@@ -4,6 +4,9 @@
+   const $ = (id) => document.getElementById(id);
+   const PAGE_SIZE = 50;
+   const POLL_INTERVAL = 1000;
++  const RATE_WINDOW_MS = 5000;
++  const RATE_MIN_WINDOW_MS = 1000;
++  const DEBUG_SNAPSHOT_LIMIT = 200;
+   const ACTIVE_STATES = new Set(['fetching_proxy', 'connecting', 'requesting', 'retrying']);
+   const STATUS_LABELS = {
+     queued: '排队中', fetching_proxy: '从代理池取用', connecting: '连接代理',
+@@ -15,6 +18,9 @@
      verification_code: '验证码', security_repair: '安全修复', repair_unspecified: '待细分',
      timeout: '超时', error: '错误', web_error: 'Web 复核错误',
    };
 +  const PRIMARY_VERDICTS = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
++  const DEBUG_STATUSES = new Set(['running', 'completed', 'canceled']);
++  const DEBUG_VERDICTS = new Set(Object.keys(VERIFICATION_LABELS));
    const RUN_LABELS = {running: '进行中', completed: '已完成', canceled: '已取消'};
    const form = $('run-form');
    const commonFields = ['run-mode', 'proxy-url', 'concurrency', 'timeout', 'attempts'];
-@@ -34,10 +35,69 @@
+@@ -33,22 +39,178 @@
+   let importedAccounts = null;
    let updatingAccountPreview = false;
    let speedSamples = [];
++  let speedRunID = null;
++  let speedClockKind = null;
++  let terminalTelemetry = null;
++  const debugSnapshots = [];
++  let debugRunSource = null;
++  let debugRunSequence = 0;
++  let debugRunLabel = '';
++  let lastDebugSignature = '';
    let deviceInventoryBusy = false;
 +  let otherExpanded = false;
 +  let proxySaving = false;
@@ -688,6 +730,11 @@
    function count(value) { return Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0; }
    function format(value) { return numberFormat.format(count(value)); }
    function verificationMode() { return $('run-mode').value === 'account_verification'; }
+-  function hourlySpeed(run, completed) {
+-    const now = Date.now();
+-    if (!speedSamples.length || speedSamples[0].runId !== run.id) speedSamples = [];
+-    speedSamples.push({runId: run.id, at: now, completed});
+-    speedSamples = speedSamples.filter((sample) => sample.runId === run.id && now - sample.at <= 5000);
 +  function isOtherVerdict(code) { return typeof code === 'string' && code.length > 0 && !PRIMARY_VERDICTS.has(code); }
 +  function renderOtherDetails() {
 +    const verifying = currentRun && currentRun.mode === 'account_verification';
@@ -740,10 +787,115 @@
 +    $('status-filter').value = 'verdict:other'; page = 1; renderTasks();
 +    $('results-title').scrollIntoView?.({behavior: 'smooth', block: 'start'});
 +  }
-   function hourlySpeed(run, completed) {
-     const now = Date.now();
-     if (!speedSamples.length || speedSamples[0].runId !== run.id) speedSamples = [];
-@@ -119,7 +179,7 @@
++  function resultClock() {
++    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
++      const at = performance.now();
++      if (Number.isFinite(at)) return {at, kind: 'monotonic'};
++    }
++    return {at: Date.now(), kind: 'wall'};
++  }
++  function resultElapsedMS(run, stopped) {
++    const started = new Date(run.started_at).getTime();
++    const ended = stopped ? new Date(run.finished_at).getTime() : Date.now();
++    return Number.isFinite(started) && Number.isFinite(ended) && ended >= started ? ended - started : null;
++  }
++  function getResultTelemetry(run) {
++    const processed = count(run.succeeded) + count(run.failed);
++    const terminal = count(run.completed);
++    const canceled = count(run.canceled);
++    if (speedRunID !== run.id) {
++      speedRunID = run.id; speedClockKind = null; speedSamples = []; terminalTelemetry = null;
++    }
++    if (run.status !== 'running') {
++      speedSamples = [];
++      if (!terminalTelemetry) {
++        const elapsedMS = resultElapsedMS(run, true);
++        const average = elapsedMS > 0 ? processed * 3600000 / elapsedMS : null;
++        terminalTelemetry = {elapsedMS, averagePerHour: Number.isFinite(average) ? average : null};
++      }
++      return {processed, terminal, canceled, currentPerHour: 0, averagePerHour: terminalTelemetry.averagePerHour, elapsedMS: terminalTelemetry.elapsedMS, state: 'stopped'};
++    }
++    // A future/unknown state may precede running. Do not let that provisional
++    // stopped view poison the eventual, confirmed terminal average.
++    terminalTelemetry = null;
++    const clock = resultClock();
++    const previous = speedSamples[speedSamples.length - 1];
++    if (speedClockKind !== clock.kind || (previous && (clock.at < previous.at || processed < previous.processed))) speedSamples = [];
++    speedClockKind = clock.kind;
++    speedSamples = speedSamples.filter(sample => clock.at - sample.at >= 0 && clock.at - sample.at <= RATE_WINDOW_MS);
++    const latest = speedSamples[speedSamples.length - 1];
++    if (latest && latest.at === clock.at) latest.processed = processed;
++    else speedSamples.push({at: clock.at, processed});
++    // Polls normally arrive once a second; also bound manual-refresh bursts.
++    if (speedSamples.length > DEBUG_SNAPSHOT_LIMIT) speedSamples.splice(0, speedSamples.length - DEBUG_SNAPSHOT_LIMIT);
+     const oldest = speedSamples[0];
+-    const seconds = oldest && now > oldest.at ? (now - oldest.at) / 1000 : 0;
+-    if (seconds > 0) return Math.max(0, (completed - oldest.completed) * 3600 / seconds);
+-    const started = new Date(run.started_at).getTime();
+-    const elapsed = Number.isFinite(started) ? Math.max(0, (now - started) / 1000) : 0;
+-    return elapsed > 0 ? completed * 3600 / elapsed : 0;
++    const windowMS = clock.at - oldest.at;
++    const rate = windowMS >= RATE_MIN_WINDOW_MS ? (processed - oldest.processed) * 3600000 / windowMS : null;
++    const currentPerHour = Number.isFinite(rate) && rate >= 0 ? rate : null;
++    return {processed, terminal, canceled, currentPerHour, averagePerHour: null, elapsedMS: resultElapsedMS(run, false), state: currentPerHour === null ? 'sampling' : 'running'};
++  }
++  function debugCounter(value) {
++    return typeof value === 'number' && Number.isFinite(value) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.floor(value))) : 0;
++  }
++  function recordDebugSnapshot(run, telemetry) {
++    // Deliberately read only aggregate fields. Never enumerate a run, its tasks,
++    // accounts, request text, proxy URLs, headers, or device identities.
++    if (debugRunSource !== run.id) {
++      debugRunSource = run.id; debugRunLabel = `run-${++debugRunSequence}`;
++    }
++    const status_counts = {};
++    DEBUG_VERDICTS.forEach(key => { status_counts[key] = 0; });
++    status_counts.unknown = 0;
++    const verdicts = run.verification_statuses;
++    if (verdicts && typeof verdicts === 'object' && !Array.isArray(verdicts)) {
++      Object.keys(verdicts).forEach(key => {
++        const value = debugCounter(verdicts[key]);
++        if (DEBUG_VERDICTS.has(key)) status_counts[key] = value;
++        else status_counts.unknown = Math.min(Number.MAX_SAFE_INTEGER, status_counts.unknown + value);
++      });
++    }
++    const safeRate = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
++    const summary = {
++      runId: debugRunLabel,
++      status: DEBUG_STATUSES.has(run.status) ? run.status : 'unknown',
++      elapsed_ms: telemetry.elapsedMS === null ? null : debugCounter(telemetry.elapsedMS),
++      processed: debugCounter(telemetry.processed), terminal: debugCounter(telemetry.terminal), canceled: debugCounter(telemetry.canceled),
++      rate: {state: telemetry.state, current_per_hour: safeRate(telemetry.currentPerHour), average_per_hour: safeRate(telemetry.averagePerHour)},
++      status_counts,
++    };
++    const signature = JSON.stringify(summary);
++    if (signature === lastDebugSignature) return;
++    lastDebugSignature = signature;
++    debugSnapshots.push({timestamp: new Date().toISOString(), ...summary});
++    if (debugSnapshots.length > DEBUG_SNAPSHOT_LIMIT) debugSnapshots.splice(0, debugSnapshots.length - DEBUG_SNAPSHOT_LIMIT);
++    $('download-debug').disabled = debugSnapshots.length === 0;
++  }
++  function debugDiagnostics() {
++    return {
++      schema: 'proxyflow-ui-aggregate-v1',
++      scope: '仅记录本页面打开期间的聚合统计；不能补回历史请求/超时阶段，不包含逐账号协议日志。',
++      notes: ['结果速度只统计成功加失败的非取消终态，不是实际请求速率。', '不含请求原文、账号、密码、代理、设备标识或请求头；运行编号为本页面本地别名。', '只读导出，不改变超时、代理分配或重试策略；刷新页面后本地记录清空。'],
++      snapshots: JSON.parse(JSON.stringify(debugSnapshots)),
++    };
++  }
++  function downloadDebugDiagnostics() {
++    if (!debugSnapshots.length) return;
++    const blob = new Blob([JSON.stringify(debugDiagnostics(), null, 2)], {type: 'application/json;charset=utf-8'});
++    const url = URL.createObjectURL(blob);
++    const link = document.createElement('a');
++    link.href = url; link.download = 'proxyflow-ui-diagnostics.json';
++    document.body.append(link);
++    try { link.click(); }
++    finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 0); }
+   }
+   function normalizeAccountLines(value) { return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean); }
+   function runningVerification() {
+@@ -119,7 +281,7 @@
    }
    function setFormState() {
      const running = currentRun && currentRun.status === 'running';
@@ -752,7 +904,7 @@
      const verifying = verificationMode();
      document.querySelectorAll('.proxy-only').forEach((element) => { element.hidden = verifying; });
      document.querySelectorAll('.verification-only').forEach((element) => { element.hidden = !verifying; });
-@@ -133,14 +193,22 @@
+@@ -133,14 +295,22 @@
      verificationFields.forEach((id) => { $(id).disabled = busy || !verifying; });
      $('target-url').required = !verifying;
      $('total').required = !verifying;
@@ -778,7 +930,14 @@
      if (!currentRun) {
        $('success-title').textContent = verifying ? '明确结论' : '成功';
        $('failure-title').textContent = verifying ? '未明确 / 错误' : '失败';
-@@ -165,6 +233,7 @@
+@@ -159,12 +329,14 @@
+     $('quick-cancel').disabled = !running || canceling;
+     $('quick-cancel').textContent = canceling ? '正在取消…' : '立即取消';
+     $('refresh-button').disabled = !currentRun;
++    $('download-debug').disabled = debugSnapshots.length === 0;
+   }
+   function setSnapshot(snapshot) {
+     if (typeof snapshot.id !== 'string' || !Array.isArray(snapshot.tasks)) {
        throw new Error('任务响应缺少 id 或 tasks，请检查服务版本。');
      }
      const wasRunningVerification = runningVerification();
@@ -786,7 +945,7 @@
      currentRun = snapshot;
      if (snapshot.status !== 'running') canceling = false;
      renderOverview();
-@@ -202,8 +271,8 @@
+@@ -202,30 +374,36 @@
      $('verdict-missing').textContent = format(verdict('not_found'));
      $('verdict-mac').textContent = format(verdict('need_mac'));
      $('verdict-timeout').textContent = format(verdict('timeout'));
@@ -797,7 +956,37 @@
      const total = count(run.total);
      const succeeded = count(run.succeeded);
      const failed = count(run.failed);
-@@ -262,6 +331,10 @@
+     const canceled = count(run.canceled);
+     const completed = count(run.completed);
++    const telemetry = getResultTelemetry(run);
++    recordDebugSnapshot(run, telemetry);
+     const active = count(run.active);
+     const requesting = count(run.requesting);
+     const peakRequesting = count(run.peak_requesting);
+     const queued = Math.max(0, total - succeeded - failed - canceled - active);
+     $('completed-count').textContent = format(completed);
++    $('processed-count').textContent = format(telemetry.processed);
+     $('total-count').textContent = `/ ${format(total)}`;
+     $('success-count').textContent = format(succeeded);
+     $('failure-count').textContent = format(failed);
+     $('active-count').textContent = format(requesting);
+-    $('hourly-speed').textContent = format(Math.round(hourlySpeed(run, completed)));
++    $('hourly-speed').textContent = telemetry.currentPerHour === null ? '采样中' : format(Math.round(telemetry.currentPerHour));
++    $('hourly-speed-note').textContent = telemetry.state === 'stopped' ? '已停止 · 即时结果速度为 0' : telemetry.state === 'sampling' ? '采样中 · 至少需要 1 秒有效窗口' : '结果条/小时 · 最近 5 秒；不是请求速率';
++    $('average-result-speed').textContent = telemetry.state !== 'stopped' ? '—' : telemetry.averagePerHour === null ? '不可用' : format(Math.round(telemetry.averagePerHour));
++    $('average-result-speed').title = telemetry.state === 'stopped' && telemetry.averagePerHour === null ? '缺少有效的开始/结束时间，不使用当前时间外推。' : '仅用成功加失败的非取消终态数除以本轮开始至结束时间；不是实际请求速率。';
+     $('queued-count').textContent = `峰值 ${format(peakRequesting)} · 已取消 ${format(canceled)}`;
+     const phaseLabels = {prefetching: '正在分批获取代理', running: '正在经代理访问目标', registering_devices: '正在复用或注册设备', verifying_accounts: '正在验证账号', finished: '本次任务结束'};
+     $('phase-label').textContent = phaseLabels[run.phase] || RUN_LABELS[run.status] || '正在执行';
+     $('proxy-count').textContent = verifying ? `IP池 空闲 ${format(run.proxy_idle)} · 使用中 ${format(run.proxy_in_use)} · 租约 ${format(run.proxy_leases)} · 补充中 ${format(run.proxy_fetching)} · 获取 ${format(run.proxy_fetches)} 次` : `代理池 ${format(run.proxy_count)} 个 · 获取 ${format(run.proxy_fetches)} 次`;
+     $('proxy-count').title = verifying ? '设备身份持久化保存在服务端配置目录，不随任务临时文件删除。' : `已获取 ${format(run.proxy_count)} 个代理；唯一端点 ${format(run.unique_proxy_endpoints)} 个（不等于独立出口 IP）`;
+     const percent = total ? Math.min(100, completed / total * 100) : 0;
+-    $('completion-percent').textContent = `${percent.toFixed(1)}% 已完成`;
++    $('completion-percent').textContent = `${percent.toFixed(1)}% 已结束（含取消）`;
+     $('progress').setAttribute('aria-valuenow', percent.toFixed(1));
+     $('progress-success').style.width = `${total ? succeeded / total * 100 : 0}%`;
+     $('progress-failure').style.width = `${total ? failed / total * 100 : 0}%`;
+@@ -262,6 +440,10 @@
      if (!currentRun) return [];
      const filter = $('status-filter').value;
      if (filter === 'all') return currentRun.tasks;
@@ -808,7 +997,7 @@
      return currentRun.tasks.filter((task) => filter === 'active' ? ACTIVE_STATES.has(task.status) : task.status === filter);
    }
    function cell(text, className) {
-@@ -271,6 +344,8 @@
+@@ -271,6 +453,8 @@
      return td;
    }
    function renderTasks() {
@@ -817,7 +1006,7 @@
      const verifying = currentRun && currentRun.mode === 'account_verification';
      $('col-item').textContent = verifying ? '账号' : '请求';
      $('col-status').textContent = verifying ? '验证结论' : '状态';
-@@ -302,7 +377,21 @@
+@@ -302,7 +486,21 @@
        const successDetail = currentRun.response_mode === 'status_only' ? 'HTTP 状态成功，未验证正文完整' : currentRun.response_mode === 'sample_body' ? '响应采样完成（最多64KiB）' : '请求已完成（历史条件）';
        const detail = redact(verifying ? task.detail || task.error || '' : task.error || (task.status === 'succeeded' ? successDetail : ''));
        const code = redact(task.error_code);
@@ -840,7 +1029,7 @@
        const timing=verifying ? null : task.timing;
        const timingText=timing ? `SOCKS5建连 ${Number(timing.connect_ms||0).toFixed(1)} ms · TLS ${Number(timing.tls_ms||0).toFixed(1)} ms · 首字节等待 ${Number(timing.ttfb_ms||0).toFixed(1)} ms（无首字节时为0） · 完整响应头 ${timing.headers_ms === undefined ? '—' : Number(timing.headers_ms).toFixed(1)} ms · 正文读取 ${timing.body_read_ms === undefined ? '—' : Number(timing.body_read_ms).toFixed(1)} ms · 正文样本 ${timing.body_bytes === undefined ? '—' : format(timing.body_bytes)} 字节` : '';
        error.title = `${error.textContent}${timingText ? ' | '+timingText : ''}`;
-@@ -310,6 +399,7 @@
+@@ -310,6 +508,7 @@
        fragment.append(row);
      });
      $('task-body').replaceChildren(fragment);
@@ -848,7 +1037,7 @@
      $('empty-state').hidden = visible.length > 0;
      const emptyTitle = $('empty-state').querySelector('h3');
      const emptyDescription = $('empty-state').querySelector('p');
-@@ -347,7 +437,7 @@
+@@ -347,7 +546,7 @@
  
    form.addEventListener('submit', async (event) => {
      event.preventDefault();
@@ -857,7 +1046,7 @@
      if (!form.reportValidity()) return;
      const proxySource = $('proxy-url').value.trim();
      if (!proxySource && !serverConfigured) { showError('请填写代理 API URL 或 SOCKS5 地址。'); $('proxy-url').focus(); return; }
-@@ -395,6 +485,33 @@
+@@ -395,6 +594,34 @@
      $('toggle-secret').setAttribute('aria-label', reveal ? '隐藏代理来源' : '显示代理来源');
      $('toggle-secret').setAttribute('aria-pressed', String(reveal));
    });
@@ -888,10 +1077,11 @@
 +  $('verdict-other-button').addEventListener('click', () => { otherExpanded = !otherExpanded; renderOtherDetails(); });
 +  $('filter-other').addEventListener('click', () => { $('other-detail-filter').value = 'all'; filterOtherResults(); });
 +  $('other-detail-filter').addEventListener('change', filterOtherResults);
++  $('download-debug').addEventListener('click', downloadDebugDiagnostics);
    async function cancelCurrentRun() {
      if (!currentRun || currentRun.status !== 'running' || canceling) return;
      canceling = true;
-@@ -448,7 +565,15 @@
+@@ -448,7 +675,15 @@
      setFormState();
      void refreshDeviceInventory();
    });
@@ -908,7 +1098,7 @@
    $('previous-page').addEventListener('click', () => { page--; renderTasks(); });
    $('next-page').addEventListener('click', () => { page++; renderTasks(); });
    $('refresh-button').addEventListener('click', () => {
-@@ -466,6 +591,7 @@
+@@ -466,6 +701,7 @@
    window.addEventListener('pagehide', () => { requestGeneration++; stopPolling(); });
  
    async function loadConfig() {
@@ -916,7 +1106,7 @@
      try {
        const config = await request('/api/config');
        if (config.fd_limits && $('fd-note')) {
-@@ -474,7 +600,12 @@
+@@ -474,7 +710,12 @@
        }
        if (Number.isInteger(config.default_proxy_ttl_seconds) && config.default_proxy_ttl_seconds >= 1 && config.default_proxy_ttl_seconds <= 86400) $('proxy-ttl').value = String(config.default_proxy_ttl_seconds);
        if (['status_only', 'sample_body'].includes(config.default_response_mode)) $('response-mode').value = config.default_response_mode;
@@ -930,7 +1120,7 @@
        verifierAvailable = Boolean(config.verifier_available);
        if (Number.isInteger(config.max_concurrency) && config.max_concurrency > 0) $('concurrency').max = String(config.max_concurrency);
        if (Number.isInteger(config.max_total) && config.max_total > 0) $('total').max = String(config.max_total);
-@@ -488,8 +619,10 @@
+@@ -488,8 +729,10 @@
        setFormState();
        void refreshDeviceInventory();
      } catch (error) {
@@ -945,7 +1135,7 @@
    renderTasks();
 --- a/internal/server/web/style.css
 +++ b/internal/server/web/style.css
-@@ -25,3 +25,9 @@
+@@ -25,3 +25,11 @@
  .config-device-inventory{margin:-4px 0 18px;border:1px solid #dbeafe;border-radius:10px;background:#f8fbff;overflow:hidden}.inventory-title{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-bottom:1px solid #e5efff;color:#1e3a8a}.inventory-title span{font-size:.76rem;font-weight:700}.inventory-title small{color:#71809a;font-size:.65rem}.inventory-values{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}.inventory-values span{display:flex;flex-direction:column;gap:2px;padding:8px 7px;border-left:1px solid #e5efff;color:#7a879a;font-size:.62rem;text-align:center}.inventory-values span:first-child{border-left:0}.inventory-values strong{color:#1f3f78;font-size:.92rem;font-variant-numeric:tabular-nums}@media(max-width:520px){.inventory-values{grid-template-columns:repeat(5,minmax(48px,1fr))}.inventory-values span{padding:8px 3px;font-size:.58rem}.inventory-values strong{font-size:.85rem}}
  
  .inventory-help{margin:0;padding:6px 10px;border-top:1px solid #e5efff;color:#71809a;font-size:.65rem;line-height:1.6}
@@ -955,6 +1145,8 @@
 +.verdict-grid>div.other-card{padding:0}.other-card>button{width:100%;height:100%;min-height:98px;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:10px;border:0;background:#f5f8ff;color:#101828;text-align:left;padding:15px 17px}.other-card>button:hover{background:#eaf1ff}.other-card>button>span{font-size:.75rem;color:#4169a5}.other-card>button>strong{font-size:1.85rem;line-height:1.2;font-variant-numeric:tabular-nums}.other-card button:focus-visible{outline:2px solid #2563eb;outline-offset:-3px}
 +.other-details{order:5;margin:12px 20px 0;padding:16px;border:1px solid #bfdbfe;border-radius:10px;background:#f8fbff;min-width:0}.other-details[hidden]{display:none}.other-details-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.other-details h3{font-size:.95rem;color:#1e3a8a}.other-details p{font-size:.76rem;line-height:1.7;color:#64748b;margin-top:8px}.other-breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:12px}.other-category{display:flex;align-items:center;justify-content:space-between;gap:12px;background:white;border:1px solid #dbe5f3;border-radius:7px;padding:9px 11px;color:#334155;text-align:left}.other-category span{font-size:.76rem;overflow-wrap:anywhere;min-width:0}.other-category strong{font-size:1rem;color:#1d4ed8}.other-category:hover{border-color:#60a5fa;background:#eff6ff}.other-filter-row{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}.other-filter-row label{margin:0;color:#475569;font-size:.76rem}.other-filter-row select{width:auto;max-width:100%;min-width:180px;background:#fff;color:#334155;border-color:#cbd5e1;height:36px}
 +.error-cell{white-space:normal;overflow:visible;max-width:380px;min-width:190px}.result-detail summary{cursor:pointer;font-size:.76rem;line-height:1.7;overflow-wrap:anywhere;color:#475569}.result-detail[open] summary{color:#2563eb}.result-detail-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8;font-size:.75rem;margin-top:8px;padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;color:#334155}.result-detail-body::selection{background:#bfdbfe}@media(max-width:520px){.other-details{margin:10px 14px 0;padding:12px}.other-card>button{padding:13px 16px;min-height:92px}.other-breakdown{grid-template-columns:1fr}.error-cell{min-width:180px}}
++.processed-note{font-size:.68rem;line-height:1.6;color:#64748b}.processed-note b{font-weight:700;color:#334155}.average-result-label{font-size:.65rem;line-height:1.5;color:#64748b;margin-top:4px}.average-result-value{font-size:.8rem;color:#334155;font-variant-numeric:tabular-nums}.average-result-value small{font-size:.62rem;color:#7b8596}.debug-export-note{margin:0;padding:10px 20px;background:#f8fafc;border-bottom:1px solid #e5e8ed;color:#64748b;font-size:.72rem;line-height:1.7}.metric.speed>strong{font-size:clamp(1rem,1.8vw,1.8rem);overflow-wrap:anywhere}.table-controls{flex-wrap:wrap}@media(max-width:520px){.debug-export-note{padding:10px 14px}.average-result-label{font-size:.62rem}}
++.metric-total-values{display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 6px;min-width:0}.metric-total-values>strong{font-size:clamp(1.15rem,1.65vw,1.8rem);min-width:0;overflow-wrap:anywhere}.metric-total-values>.metric-denominator{flex-basis:100%;display:block;margin-left:0;white-space:normal;overflow-wrap:anywhere;font-size:.72rem}.other-card>button{min-width:0}.other-card>button>strong{font-size:clamp(1rem,1.5vw,1.85rem);max-width:100%;overflow-wrap:anywhere}
 --- /dev/null
 +++ b/scripts/ui_observability_test.cjs
 @@ -0,0 +1,307 @@
@@ -1265,3 +1457,260 @@
 +  console.log(`RESULT ${Object.keys(scenarios).length - failed}/${Object.keys(scenarios).length} passed (offline local fixtures; no real networking)`);
 +  process.exitCode = failed ? 1 : 0;
 +})();
+--- /dev/null
++++ b/scripts/telemetry_ui_test.cjs
+@@ -0,0 +1,254 @@
++'use strict';
++// Offline local DOM/response fixtures only: no account execution or real networking.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const root = path.resolve(process.argv[2] || path.join(__dirname, '..'));
++const PRIMARY = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
++const decode = text => String(text).replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
++
++function fixture(options = {}) {
++  const ids = new Map();
++  let wall = Date.parse('2026-11-28T00:00:00.000Z'), mono = 0;
++  const blobs = [], revoked = [], downloads = [];
++  class ClockDate extends Date { constructor(...args) { super(...(args.length ? args : [wall])); } static now() { return wall; } }
++  class FixtureURL extends URL {
++    static createObjectURL(blob) { blobs.push(blob); return `blob:offline-fixture-${blobs.length}`; }
++    static revokeObjectURL(url) { revoked.push(url); }
++  }
++  let activeElement = null;
++  class Element {
++    constructor(tag = 'div', attrs = {}) {
++      this.tagName = String(tag).toUpperCase(); this.children = []; this.parentNode = null;
++      this.attrs = {}; this.listeners = {}; this.style = {}; this.dataset = {};
++      this._text = ''; this.value = ''; this.hidden = false; this.disabled = false; this.required = false;
++      this.checked = false; this.className = ''; this.type = ''; this.placeholder = '';
++      Object.entries(attrs).forEach(([key, value]) => this.setAttribute(key, value));
++      this.classList = {
++        contains: name => this.className.split(/\s+/).includes(name),
++        add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(' '); },
++        remove: (...names) => { this.className = this.className.split(/\s+/).filter(name => !names.includes(name)).join(' '); },
++        toggle: (name, force) => { const yes = force === undefined ? !this.classList.contains(name) : Boolean(force); if (yes) this.classList.add(name); else this.classList.remove(name); return yes; },
++      };
++    }
++    setAttribute(name, value = '') {
++      const text = String(value); this.attrs[name] = text;
++      if (name === 'id') { this.id = text; ids.set(text, this); }
++      if (name === 'class') this.className = text;
++      if (['value', 'type', 'placeholder', 'name', 'title'].includes(name)) this[name] = text;
++      if (['hidden', 'disabled', 'required', 'checked', 'open'].includes(name)) this[name] = true;
++      if (name.startsWith('data-')) this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = text;
++    }
++    getAttribute(name) { return Object.hasOwn(this.attrs, name) ? this.attrs[name] : null; }
++    removeAttribute(name) { delete this.attrs[name]; if (['hidden', 'disabled', 'required', 'checked', 'open'].includes(name)) this[name] = false; }
++    addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
++    async fire(name, extra = {}) {
++      const event = {target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...extra};
++      for (const fn of this.listeners[name] || []) await fn(event);
++    }
++    click() { if (this.tagName === 'A') downloads.push({href: this.href, filename: this.download}); return this.fire('click'); }
++    focus() { this.focused = true; activeElement = this; }
++    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
++    closest(selector) { for (let node = this; node; node = node.parentNode) if (node.matches(selector)) return node; return null; }
++    scrollIntoView() { this.scrolled = true; }
++    reportValidity() { return true; }
++    append(...children) {
++      for (let child of children) {
++        if (child === null || child === undefined) continue;
++        if (typeof child !== 'object') { const text = new Element('#text'); text._text = String(child); child = text; }
++        if (child.tagName === '#FRAGMENT') { this.append(...child.children); continue; }
++        child.parentNode = this; this.children.push(child);
++      }
++    }
++    appendChild(child) { this.append(child); return child; }
++    replaceChildren(...children) { this.children = []; this._text = ''; this.append(...children); }
++    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
++    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
++    set textContent(value) { this._text = String(value ?? ''); this.children = []; }
++    get innerHTML() { return this.textContent; }
++    set innerHTML(value) { this.children = []; this._text = ''; parse(String(value), this); }
++    get options() { return this.children.filter(child => child.tagName === 'OPTION'); }
++    matches(selector) {
++      if (selector.includes(',')) return selector.split(',').some(part => this.matches(part.trim()));
++      if (selector.startsWith('#')) return this.id === selector.slice(1);
++      if (selector.startsWith('.')) return this.className.split(/\s+/).includes(selector.slice(1));
++      const match = selector.match(/^([\w-]+)?(?:\[([\w-]+)(?:=["']?([^"'\]]+)["']?)?\])?$/);
++      if (!match) return false;
++      return (!match[1] || this.tagName.toLowerCase() === match[1].toLowerCase()) && (!match[2] || (Object.hasOwn(this.attrs, match[2]) && (match[3] === undefined || this.attrs[match[2]] === match[3])));
++    }
++    querySelectorAll(selector) {
++      const result = [];
++      for (const child of this.children) { if (child.matches(selector)) result.push(child); result.push(...child.querySelectorAll(selector)); }
++      return result;
++    }
++    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
++  }
++  function parse(html, host) {
++    const stack = [host], voidTags = new Set(['meta', 'link', 'input', 'br', 'hr', 'img', 'source', 'area', 'base', 'embed', 'wbr']);
++    for (const match of html.matchAll(/<!--[\s\S]*?-->|<![^>]*>|<\/?[\w-]+\b[^>]*>|[^<]+/g)) {
++      const token = match[0]; if (token.startsWith('<!')) continue;
++      if (token.startsWith('</')) { const tag = token.match(/^<\/([\w-]+)/)[1].toUpperCase(); while (stack.length > 1) { const last = stack.pop(); if (last.tagName === tag) break; } continue; }
++      if (token.startsWith('<')) {
++        const tag = token.match(/^<([\w-]+)/)[1], attrs = {};
++        for (const attr of token.slice(tag.length + 1, -1).matchAll(/([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) attrs[attr[1]] = decode(attr[2] ?? attr[3] ?? attr[4] ?? '');
++        const node = new Element(tag, attrs); stack.at(-1).append(node);
++        if (!voidTags.has(tag.toLowerCase()) && !token.endsWith('/>')) stack.push(node);
++      } else { const node = new Element('#text'); node._text = decode(token); stack.at(-1).append(node); }
++    }
++  }
++  const doc = new Element('#document');
++  parse(fs.readFileSync(path.join(root, 'internal/server/web/index.html'), 'utf8'), doc);
++  for (const select of doc.querySelectorAll('select')) { const option = select.options.find(node => Object.hasOwn(node.attrs, 'selected')) || select.options[0]; if (option) select.value = option.value; }
++  const get = id => { assert.ok(ids.has(id), `missing DOM id ${id}`); return ids.get(id); };
++  get('run-mode').value = 'account_verification'; get('status-filter').value = 'all';
++  get('total').value = '1'; get('accounts-input').value = '';
++  const requests = [], storageWrites = [];
++  let handler = async (url) => {
++    if (url === '/api/config') return {proxy_configured: false, proxy_saved: false, verifier_available: true};
++    if (url === '/api/devices') return {available: 0, idle: 0, registered: 0, in_use: 0, registering: 0, source: 'persistent_store'};
++    throw new Error(`unexpected offline fixture request ${url}`);
++  };
++  const storage = {getItem() { return null; }, setItem(key, value) { storageWrites.push([key, value]); }, removeItem() {}, clear() {}};
++  const window = {addEventListener() {}, localStorage: storage, sessionStorage: storage, scrollTo() {}};
++  const context = {Intl, Date: ClockDate, console, AbortController, AbortSignal, URL: FixtureURL, URLSearchParams, Blob, window,
++    ...(options.monotonic === false ? {} : {performance: {now: () => mono}}),
++    localStorage: storage, sessionStorage: storage,
++    document: {hidden: false, body: doc.querySelector('body'), get activeElement() { return activeElement; }, getElementById: get, addEventListener() {}, querySelectorAll: selector => doc.querySelectorAll(selector), querySelector: selector => doc.querySelector(selector), createDocumentFragment: () => new Element('#fragment'), createElement: tag => new Element(tag)},
++    setTimeout(fn, ms) { if (ms === 0) queueMicrotask(fn); return 1; }, clearTimeout() {}, setInterval() {},
++    fetch: async (url, options = {}) => {
++      requests.push({url: String(url), ...options});
++      const response = await handler(String(url), options);
++      if (response && Object.hasOwn(response, 'fixtureStatus')) return {ok: response.fixtureStatus >= 200 && response.fixtureStatus < 300, status: response.fixtureStatus, json: async () => response.body};
++      return {ok: true, status: 200, json: async () => response};
++    },
++  };
++  context.Option = function(text, value) { const option = new Element('option', {value}); option.textContent = text; return option; };
++  const marker = '  renderTasks();\n  void loadConfig();';
++  let source = fs.readFileSync(path.join(root, 'internal/server/web/app.js'), 'utf8');
++  assert.ok(source.includes(marker), 'test bootstrap marker missing');
++  source = source.replace(marker, '  globalThis.observabilityUI = {setSnapshot, filteredTasks, renderTasks, setFormState, loadConfig, redact, getResultTelemetry: typeof getResultTelemetry === "function" ? getResultTelemetry : null, debugDiagnostics: typeof debugDiagnostics === "function" ? debugDiagnostics : null, recordDebugSnapshot: typeof recordDebugSnapshot === "function" ? recordDebugSnapshot : null};\n  return;');
++  vm.runInNewContext(source, context, {filename: path.join(root, 'internal/server/web/app.js')});
++  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
++  return {ui: context.observabilityUI, get, doc, requests, storageWrites, blobs, revoked, downloads,
++    clock({wallMS, monoMS} = {}) { if (wallMS !== undefined) wall = Date.parse("2026-11-28T00:00:00.000Z") + wallMS; if (monoMS !== undefined) mono = monoMS; },
++    handler(fn) { handler = fn; }, async click(id) { await get(id).fire('click'); await settle(); }, settle,
++    selectedIDs() { return Array.from(context.observabilityUI.filteredTasks(), task => task.id).join(','); }};
++}
++function run(overrides = {}) {
++  return {id: 'offline-ui-run', mode: 'account_verification', status: 'running', phase: 'verifying_accounts',
++    tasks: [], total: 7, concurrency: 1, completed: 6, succeeded: 3, failed: 3, canceled: 0,
++    started_at: '2026-11-28T00:00:00Z', verification_statuses: {}, ...overrides};
++}
++function mixed() {
++  const statuses = ['valid', 'timeout', 'error', 'needs_setup', 'future_status', 'error', ''];
++  return run({verification_statuses: {valid: 1, timeout: 1, error: 2, needs_setup: 1, future_status: 1},
++    tasks: statuses.map((code, index) => ({id: index + 1, account: `fixture-${index + 1}`, status: index === 6 ? 'queued' : ['valid', 'needs_setup', 'future_status'].includes(code) ? 'succeeded' : 'failed', verification_status: code, detail: code, attempt: 1}))});
++}
++
++const EPOCH = '2026-11-28T00:00:00.000Z';
++function snapshot(overrides = {}) { return run({id: 'fixture-run-a', status: 'running', total: 100064, completed: 0, succeeded: 0, failed: 0, canceled: 0, started_at: EPOCH, tasks: [], ...overrides}); }
++function numeric(node) { return Number(node.textContent.replace(/,/g, '')); }
++function diagnostics(f) { assert.equal(typeof f.ui.debugDiagnostics, 'function', 'local diagnostic exporter missing'); return f.ui.debugDiagnostics(); }
++const scenarios = {
++  async 'mass cancellation is excluded from result rate and result count'() {
++    const f = fixture(); f.clock({monoMS: 10000, wallMS: 10000});
++    f.ui.setSnapshot(snapshot({completed:13910,succeeded:12392,failed:1518}));
++    f.clock({monoMS:14800,wallMS:14800});
++    f.ui.setSnapshot(snapshot({completed:100064,succeeded:12392,failed:1518,canceled:86154}));
++    assert.equal(numeric(f.get('hourly-speed')), 0, 'cancellation was counted as throughput');
++    assert.equal(numeric(f.get('processed-count')), 13910);
++    assert.equal(numeric(f.get('completed-count')), 100064);
++    assert.ok(f.get('completion-percent').textContent.includes('已结束'));
++  },
++  async 'current result rate waits for at least one second of valid samples'() {
++    const f = fixture(); f.clock({monoMS:0,wallMS:0}); f.ui.setSnapshot(snapshot({completed:1000,succeeded:1000}));
++    assert.equal(f.get('hourly-speed').textContent, '采样中');
++    f.clock({monoMS:999,wallMS:999}); f.ui.setSnapshot(snapshot({completed:1010,succeeded:1010}));
++    assert.equal(f.get('hourly-speed').textContent, '采样中');
++    f.clock({monoMS:1000,wallMS:1000}); f.ui.setSnapshot(snapshot({completed:1020,succeeded:1020}));
++    assert.equal(numeric(f.get('hourly-speed')), 72000);
++  },
++  async 'terminal rate is zero and first finished-time average remains frozen on refresh'() {
++    const f = fixture(); const final=snapshot({status:'canceled',completed:100064,succeeded:12392,failed:1518,canceled:86154,finished_at:'2026-11-28T00:01:40.000Z'});
++    f.clock({monoMS:100000,wallMS:100000}); f.ui.setSnapshot(final);
++    assert.equal(numeric(f.get('hourly-speed')),0); assert.match(f.get('hourly-speed-note').textContent,/已停止/);
++    assert.equal(numeric(f.get('average-result-speed')),500760);
++    assert.match(f.get('average-result-speed-label').textContent,/截至结束/);
++    f.clock({monoMS:500000,wallMS:500000}); f.ui.setSnapshot({...final,finished_at:'2026-11-28T00:05:00.000Z'});
++    assert.equal(numeric(f.get('average-result-speed')),500760,'terminal refresh recalculated final average');
++  },
++  async 'same-millisecond updates do not divide by zero or extrapolate a frame'() {
++    const f=fixture(); f.clock({monoMS:10,wallMS:10});
++    for(let i=0;i<20;i++) f.ui.setSnapshot(snapshot({completed:i,succeeded:i}));
++    assert.equal(f.get('hourly-speed').textContent,'采样中');
++    assert.ok(!/Infinity|NaN/.test(f.doc.textContent));
++  },
++  async 'Date fallback resets after wall-clock rollback instead of retaining future samples'() {
++    const f=fixture({monotonic:false}); f.clock({wallMS:10000}); f.ui.setSnapshot(snapshot({completed:100,succeeded:100}));
++    f.clock({wallMS:11000}); f.ui.setSnapshot(snapshot({completed:110,succeeded:110})); assert.equal(numeric(f.get('hourly-speed')),36000);
++    f.clock({wallMS:9000}); f.ui.setSnapshot(snapshot({completed:111,succeeded:111})); assert.equal(f.get('hourly-speed').textContent,'采样中');
++    f.clock({wallMS:9999}); f.ui.setSnapshot(snapshot({completed:120,succeeded:120})); assert.equal(f.get('hourly-speed').textContent,'采样中');
++    f.clock({wallMS:10000}); f.ui.setSnapshot(snapshot({completed:121,succeeded:121})); assert.equal(numeric(f.get('hourly-speed')),36000);
++  },
++  async 'monotonic sampling ignores a client wall-clock jump'() {
++    const f=fixture(); f.clock({monoMS:10000,wallMS:10000}); f.ui.setSnapshot(snapshot({completed:100,succeeded:100}));
++    f.clock({monoMS:11000,wallMS:-100000}); f.ui.setSnapshot(snapshot({completed:200,succeeded:200}));
++    assert.equal(numeric(f.get('hourly-speed')),360000);
++  },
++  async 'new run and regressed result counter both reset rate samples'() {
++    const f=fixture(); f.clock({monoMS:0,wallMS:0}); f.ui.setSnapshot(snapshot({completed:1000,succeeded:1000}));
++    f.clock({monoMS:2000,wallMS:2000}); f.ui.setSnapshot(snapshot({completed:1100,succeeded:1100})); assert.equal(numeric(f.get('hourly-speed')),180000);
++    f.clock({monoMS:2010,wallMS:2010}); f.ui.setSnapshot(snapshot({id:'fixture-run-b',completed:90000,succeeded:90000})); assert.equal(f.get('hourly-speed').textContent,'采样中');
++    f.clock({monoMS:3010,wallMS:3010}); f.ui.setSnapshot(snapshot({id:'fixture-run-b',completed:90010,succeeded:90010})); assert.equal(numeric(f.get('hourly-speed')),36000);
++    f.clock({monoMS:4010,wallMS:4010}); f.ui.setSnapshot(snapshot({id:'fixture-run-b',completed:5,succeeded:5})); assert.equal(f.get('hourly-speed').textContent,'采样中');
++  },
++  async 'a polling gap over five seconds waits for a new valid window'() {
++    const f=fixture(); f.clock({monoMS:0,wallMS:0}); f.ui.setSnapshot(snapshot({completed:100,succeeded:100}));
++    f.clock({monoMS:6000,wallMS:6000}); f.ui.setSnapshot(snapshot({completed:200,succeeded:200})); assert.equal(f.get('hourly-speed').textContent,'采样中');
++    f.clock({monoMS:7000,wallMS:7000}); f.ui.setSnapshot(snapshot({completed:300,succeeded:300})); assert.equal(numeric(f.get('hourly-speed')),360000);
++  },
++  async 'unknown provisional state does not poison later running and final average'() {
++    const f=fixture(); f.ui.setSnapshot(snapshot({status:'future_status',completed:5,succeeded:5}));
++    assert.equal(numeric(f.get('hourly-speed')),0);
++    f.clock({monoMS:5000,wallMS:5000}); f.ui.setSnapshot(snapshot({completed:10,succeeded:10}));
++    f.clock({monoMS:10000,wallMS:10000}); f.ui.setSnapshot(snapshot({status:'completed',completed:10,succeeded:10,finished_at:'2026-11-28T00:00:10.000Z'}));
++    assert.equal(numeric(f.get('average-result-speed')),3600);
++  },
++  async 'missing or invalid terminal duration is unavailable rather than wall-time extrapolated'() {
++    const f=fixture(); f.clock({monoMS:100000,wallMS:100000}); f.ui.setSnapshot(snapshot({status:'canceled',completed:10,succeeded:10}));
++    assert.equal(numeric(f.get('hourly-speed')),0); assert.match(f.get('average-result-speed').textContent,/不可用|—/);
++    f.clock({monoMS:200000,wallMS:200000}); f.ui.setSnapshot(snapshot({status:'canceled',completed:10,succeeded:10}));
++    assert.match(f.get('average-result-speed').textContent,/不可用|—/);
++  },
++  async 'diagnostic snapshot ring is capped at 200 and identical terminal refresh is deduplicated'() {
++    const f=fixture();
++    for(let i=0;i<255;i++){f.clock({monoMS:i*1000,wallMS:i*1000});f.ui.setSnapshot(snapshot({completed:i,succeeded:i}));}
++    assert.equal(diagnostics(f).snapshots.length,200);
++    const g=fixture(); const final=snapshot({status:'canceled',completed:100064,succeeded:12392,failed:1518,canceled:86154,finished_at:'2026-11-28T00:01:40.000Z'});
++    g.ui.setSnapshot(final); const length=diagnostics(g).snapshots.length;
++    for(let i=0;i<30;i++){g.clock({monoMS:i*1000,wallMS:i*1000});g.ui.setSnapshot(final);}
++    assert.equal(diagnostics(g).snapshots.length,length,'repeated terminal refresh appended duplicate diagnostic entries');
++  },
++  async 'diagnostic export uses only safe aggregate allowlist and never touches forbidden fields'() {
++    const f=fixture(); assert.equal(typeof f.ui.getResultTelemetry,'function','result metric function missing'); assert.equal(typeof f.ui.recordDebugSnapshot,'function','safe ring recorder missing');
++    const canary='CANARY_PRIVATE_EMAIL_PASSWORD_PROXY_HEADER_718';
++    const candidate={id:canary,status:canary,started_at:EPOCH,finished_at:'2026-11-28T00:01:40.000Z',completed:10,succeeded:2,failed:1,canceled:7,verification_statuses:JSON.parse('{"valid":2,"'+canary+'":7,"constructor":3,"__proto__":4}')};
++    for(const key of ['tasks','account','accounts','password','url','proxy','proxy_api_url','device_id','headers','token','detail']) Object.defineProperty(candidate,key,{enumerable:true,get(){throw Error('forbidden field accessed: '+key);}});
++    const metric=f.ui.getResultTelemetry(candidate); f.ui.recordDebugSnapshot(candidate,metric);
++    const payload=diagnostics(f), text=JSON.stringify(payload); assert.ok(!text.includes(canary));
++    const entry=payload.snapshots[0]; assert.deepEqual(Object.keys(entry).sort(),['timestamp','runId','status','elapsed_ms','processed','terminal','canceled','rate','status_counts'].sort());
++    assert.match(entry.runId,/^run-\d+$/); assert.equal(entry.status,'unknown'); assert.equal(entry.status_counts.unknown,14);
++    assert.ok(!Object.hasOwn(entry.status_counts,'constructor')); assert.ok(!Object.hasOwn(entry.status_counts,'__proto__'));
++    assert.equal(entry.processed,3); assert.equal(entry.canceled,7); assert.equal(f.storageWrites.length,0);
++  },
++  async 'explicit debug download is local JSON with cleanup and no API task request'() {
++    const f=fixture(); f.ui.setSnapshot(snapshot({completed:1,succeeded:1})); const before=f.requests.length;
++    await f.click('download-debug'); assert.equal(f.blobs.length,1); assert.equal(f.downloads.length,1);
++    const payload=JSON.parse(await f.blobs[0].text()); assert.ok(Array.isArray(payload.snapshots));
++    assert.ok(f.downloads[0].filename.endsWith('.json')); assert.equal(f.revoked.length,1);
++    assert.equal(f.requests.length,before,'download made an API request'); assert.equal(f.storageWrites.length,0);
++    assert.ok(!f.requests.some(item=>item.url==='/api/runs'));
++  },
++};
++(async()=>{let failed=0;for(const[name,test]of Object.entries(scenarios)){try{await test();console.log(`PASS ${name}`);}catch(error){failed++;console.log(`FAIL ${name}: ${error.message}`);}}console.log(`RESULT ${Object.keys(scenarios).length-failed}/${Object.keys(scenarios).length} passed (offline telemetry fixtures; no real networking)`);process.exitCode=failed?1:0;})();

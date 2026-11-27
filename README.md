@@ -17,8 +17,17 @@
 git apply --check /ABSOLUTE/PATH/patches/console-usability.patch
 git apply /ABSOLUTE/PATH/patches/console-usability.patch
 node scripts/ui_observability_test.cjs /ABSOLUTE/PATH/TO/SOURCE_COPY
+node scripts/telemetry_ui_test.cjs /ABSOLUTE/PATH/TO/SOURCE_COPY
 go test -race ./...
 go vet ./...
 ```
 
 UI检查为15项纯离线fixture；另有本地代理设置的httptest。没有调用真实账号接口、真实代理或启动验证任务。本次仅改善本地展示与设置，不调整请求吞吐、验证并发或身份校验行为。
+
+## 取消统计与脱敏诊断修复
+
+- 结果速度只统计成功加失败的非取消终态；批量取消不会形成吞吐尖峰。实时采样需至少1秒，停止后即时速度为0，结束平均用任务起止时间冻结。这里不是网络请求速率。
+- “已结束（含取消）”与“已得到结果”分开显示，避免把取消当作已完成验证。
+- “下载脱敏诊断”仅导出本页面打开期间最多200条聚合快照，使用本地运行别名与状态枚举，不读取或导出账号、密码、URL、代理、设备标识、请求头或逐账号协议记录。不能补回历史请求或超时阶段。
+- 新增13项纯离线遥测检查，原15项界面与9项设备显示检查保持通过。
+- 本次没有修改认证、超时、设备注册、代理分配、换IP重试或请求并发。不会发布这些第三方批量验证核心。真实日志和用户运行数据不提交到仓库。
