@@ -1,0 +1,9 @@
+.DS_Store
+.env
+.env.*
+*.key
+*.p12
+*.pfx
+**/data/
+credentials.json
+proxy-source.json

@@ -1,0 +1,1267 @@
+--- a/.gitignore
++++ b/.gitignore
+@@ -7,3 +7,12 @@
+ # Persistent verifier state
+ /data/
+ /.venv/
++
++# Secrets and local runtime state (never publish)
++.env.*
++*.key
++*.p12
++*.pfx
++credentials.json
++**/data/
++proxy-source.json
+--- a/README.md
++++ b/README.md
+@@ -32,3 +32,12 @@
+ go test ./...
+ go vet ./...
+ ```
++
++
++## 本地界面与代理配置
++
++- “其他”是未单列卡片的结果合集，并非全是错误。点击卡片查看原始状态及数量，再按细分类别筛选；每条记录可展开完整说明。未知状态不自动判错。
++- 代理来源需显式点击“保存到本机”；保存成功后输入框清空，刷新页面或重启服务后留空即可使用。账号与密码不会因此保存。
++- 配置默认保存在系统用户配置目录的 `proxyflow/proxy-source.json`（macOS 为 `~/Library/Application Support/proxyflow/proxy-source.json`）。可用 `PROXYFLOW_SETTINGS_PATH` 指定绝对文件路径。父目录须为0700，文件为0600；这是文件权限保护，不是加密保险箱。
++- 保存项覆盖启动时的 `PROXY_API_URL`；删除保存项后恢复启动时配置。接口只返回配置是否存在，不把已保存明文发回浏览器，不使用 localStorage 存密钥。
++- 保存/删除仅允许从本机地址同源操作；不增加取代理次数、不更改验证并发，也不启动任何任务。
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -26,8 +26,9 @@
+ 		log.Printf("FD note: %s", limits.Warning)
+ 	}
+ 	app := server.New(server.Config{
+-		ProxyAPIURL: os.Getenv("PROXY_API_URL"),
+-		DeviceRoot:  os.Getenv("VERIFIER_DEVICE_ROOT"),
++		ProxyAPIURL:       os.Getenv("PROXY_API_URL"),
++		ProxySettingsPath: os.Getenv("PROXYFLOW_SETTINGS_PATH"),
++		DeviceRoot:        os.Getenv("VERIFIER_DEVICE_ROOT"),
+ 	})
+ 	srv := &http.Server{Addr: *addr, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+ 	listener, err := net.Listen("tcp", *addr)
+--- a/internal/server/http.go
++++ b/internal/server/http.go
+@@ -19,8 +19,11 @@
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, map[string]any{"ok": true}) })
+ 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+-		respond(w, 200, map[string]any{"max_concurrency": MaxConcurrency, "max_total": MaxTotal, "default_target_url": DefaultTarget, "proxy_configured": s.cfg.ProxyAPIURL != "", "verifier_available": true, "verifier_runtime": "go", "fd_limits": hostlimits.Read(), "default_proxy_ttl_seconds": 60, "default_response_mode": DefaultResponseMode})
++		configured, saved, settingsError := s.proxySettingsStatus()
++		respond(w, 200, map[string]any{"max_concurrency": MaxConcurrency, "max_total": MaxTotal, "default_target_url": DefaultTarget, "proxy_configured": configured, "proxy_saved": saved, "proxy_settings_error": settingsError, "verifier_available": true, "verifier_runtime": "go", "fd_limits": hostlimits.Read(), "default_proxy_ttl_seconds": 60, "default_response_mode": DefaultResponseMode})
+ 	})
++	mux.HandleFunc("PUT /api/settings/proxy", s.putProxySettings)
++	mux.HandleFunc("DELETE /api/settings/proxy", s.deleteProxySettings)
+ 	mux.HandleFunc("GET /api/devices", s.devices)
+ 	mux.HandleFunc("POST /api/runs", s.create)
+ 	mux.HandleFunc("GET /api/runs/{id}", s.get)
+@@ -117,7 +120,7 @@
+ 		return
+ 	}
+ 	if req.ProxyAPIURL == "" {
+-		req.ProxyAPIURL = s.cfg.ProxyAPIURL
++		req.ProxyAPIURL = s.proxySource()
+ 	}
+ 	if req.Mode == AccountVerificationMode {
+ 		accounts, labels, err := validateAccounts(req.Accounts)
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -11,11 +11,14 @@
+ var assets embed.FS
+ 
+ type Server struct {
+-	cfg      Config
+-	mu       sync.Mutex
+-	runs     map[string]*Run
+-	order    []string
+-	stopping bool
++	cfg                Config
++	settingsMu         sync.RWMutex
++	savedProxyAPIURL   string
++	proxySettingsError string
++	mu                 sync.Mutex
++	runs               map[string]*Run
++	order              []string
++	stopping           bool
+ }
+ 
+ func New(cfg Config) *Server {
+@@ -25,7 +28,9 @@
+ 	if absolute, err := filepath.Abs(cfg.DeviceRoot); err == nil {
+ 		cfg.DeviceRoot = absolute
+ 	}
+-	return &Server{cfg: cfg, runs: make(map[string]*Run)}
++	s := &Server{cfg: cfg, runs: make(map[string]*Run)}
++	s.loadProxySettings()
++	return s
+ }
+ 
+ func (s *Server) Shutdown(ctx context.Context) error {
+--- a/internal/server/types.go
++++ b/internal/server/types.go
+@@ -17,9 +17,10 @@
+ const AccountVerificationMode = "account_verification"
+ 
+ type Config struct {
+-	ProxyAPIURL      string
+-	DeviceRoot       string
+-	VerificationMock bool
++	ProxyAPIURL       string
++	ProxySettingsPath string
++	DeviceRoot        string
++	VerificationMock  bool
+ }
+ 
+ type Request struct {
+--- /dev/null
++++ b/internal/server/proxy_settings.go
+@@ -0,0 +1,247 @@
++package server
++
++import (
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++const maxProxySourceBytes = 4096
++const proxySettingsLoadError = "无法读取本地代理配置；请重新保存、删除或检查配置文件权限"
++
++// This file contains a local operator preference only. It never fetches a proxy,
++// creates a run, changes concurrency, or returns a saved URL to the browser.
++type proxySettingsFile struct {
++	ProxyAPIURL string `json:"proxy_api_url"`
++}
++
++func validProxySource(raw string) bool {
++	return len(raw) > 0 && len(raw) <= maxProxySourceBytes &&
++		!strings.ContainsAny(raw, " \t\r\n") &&
++		validURL(raw, "http", "https", "socks5", "socks5h")
++}
++
++func (s *Server) loadProxySettings() {
++	path := s.cfg.ProxySettingsPath
++	if path == "" {
++		root, err := os.UserConfigDir()
++		if err != nil {
++			s.proxySettingsError = proxySettingsLoadError
++			return
++		}
++		path = filepath.Join(root, "proxyflow", "proxy-source.json")
++	}
++	absolute, err := filepath.Abs(path)
++	if err != nil {
++		s.proxySettingsError = proxySettingsLoadError
++		return
++	}
++	s.cfg.ProxySettingsPath = absolute
++	info, err := os.Lstat(absolute)
++	if errors.Is(err, os.ErrNotExist) {
++		return
++	}
++	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 8192 || privateSettingsDirectory(filepath.Dir(absolute)) != nil {
++		s.proxySettingsError = proxySettingsLoadError
++		return
++	}
++	file, err := os.Open(absolute)
++	if err != nil {
++		s.proxySettingsError = proxySettingsLoadError
++		return
++	}
++	defer file.Close()
++	var saved proxySettingsFile
++	decoder := json.NewDecoder(io.LimitReader(file, 8193))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&saved); err != nil || !validProxySource(saved.ProxyAPIURL) {
++		s.proxySettingsError = proxySettingsLoadError
++		return
++	}
++	if decoder.Decode(new(any)) != io.EOF {
++		s.proxySettingsError = proxySettingsLoadError
++		return
++	}
++	s.savedProxyAPIURL = saved.ProxyAPIURL
++}
++
++func privateSettingsDirectory(path string) error {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return err
++	}
++	// Never chmod an existing user-selected parent such as /tmp or $HOME.
++	// A caller-provided directory must already be private; newly created ones
++	// below are 0700. Refuse symlinks rather than following another location.
++	if !info.IsDir() || info.Mode().Perm() != 0700 {
++		return errors.New("settings directory is not private")
++	}
++	return nil
++}
++
++func (s *Server) proxySource() string {
++	s.settingsMu.RLock()
++	defer s.settingsMu.RUnlock()
++	if s.savedProxyAPIURL != "" {
++		return s.savedProxyAPIURL
++	}
++	return s.cfg.ProxyAPIURL
++}
++
++func (s *Server) proxySettingsStatus() (configured, saved bool, settingsError string) {
++	s.settingsMu.RLock()
++	defer s.settingsMu.RUnlock()
++	return s.savedProxyAPIURL != "" || s.cfg.ProxyAPIURL != "", s.savedProxyAPIURL != "", s.proxySettingsError
++}
++
++func (s *Server) persistProxySource(source string) error {
++	s.settingsMu.Lock()
++	defer s.settingsMu.Unlock()
++	path := s.cfg.ProxySettingsPath
++	if path == "" {
++		return errors.New("settings path unavailable")
++	}
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return err
++	}
++	if err := privateSettingsDirectory(dir); err != nil {
++		return err
++	}
++	if info, err := os.Lstat(path); err == nil {
++		if !info.Mode().IsRegular() {
++			return errors.New("settings destination is not a regular file")
++		}
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++	file, err := os.CreateTemp(dir, ".proxy-source-")
++	if err != nil {
++		return err
++	}
++	name := file.Name()
++	defer os.Remove(name)
++	// CreateTemp is 0600; explicitly set it before writing secret bytes.
++	if err := file.Chmod(0600); err != nil {
++		file.Close()
++		return err
++	}
++	if err := json.NewEncoder(file).Encode(proxySettingsFile{ProxyAPIURL: source}); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Sync(); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(name, path); err != nil {
++		return err
++	}
++	s.savedProxyAPIURL = source
++	s.proxySettingsError = ""
++	return nil
++}
++
++func (s *Server) removeProxySource() error {
++	s.settingsMu.Lock()
++	defer s.settingsMu.Unlock()
++	path := s.cfg.ProxySettingsPath
++	if path == "" {
++		return errors.New("settings path unavailable")
++	}
++	if info, err := os.Lstat(path); err == nil {
++		if !info.Mode().IsRegular() {
++			return errors.New("settings destination is not a regular file")
++		}
++		if err := privateSettingsDirectory(filepath.Dir(path)); err != nil {
++			return err
++		}
++		if err := os.Remove(path); err != nil {
++			return err
++		}
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++	s.savedProxyAPIURL = ""
++	s.proxySettingsError = ""
++	return nil
++}
++
++func settingsLoopbackHost(hostport string) bool {
++	host := hostport
++	if value, _, err := net.SplitHostPort(hostport); err == nil {
++		host = value
++	}
++	host = strings.Trim(host, "[]")
++	return strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()
++}
++
++func allowProxySettingsWrite(w http.ResponseWriter, r *http.Request) bool {
++	// Combined with Handler's same-Origin check, this also rejects DNS rebinding
++	// Host values. The endpoint deliberately does not support remote hostnames.
++	peer, _, peerError := net.SplitHostPort(r.RemoteAddr)
++	ip := net.ParseIP(peer)
++	if !settingsLoopbackHost(r.Host) || peerError != nil || ip == nil || !ip.IsLoopback() {
++		respond(w, http.StatusForbidden, map[string]string{"error": "代理配置仅允许通过本机地址修改"})
++		return false
++	}
++	if origin := r.Header.Get("Origin"); origin != "" {
++		u, err := url.Parse(origin)
++		scheme := "http"
++		if r.TLS != nil {
++			scheme = "https"
++		}
++		if err != nil || u.Scheme != scheme || !strings.EqualFold(u.Host, r.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
++			respond(w, http.StatusForbidden, map[string]string{"error": "拒绝跨站请求"})
++			return false
++		}
++	}
++	return true
++}
++
++func (s *Server) respondProxySettings(w http.ResponseWriter) {
++	configured, saved, _ := s.proxySettingsStatus()
++	respond(w, http.StatusOK, map[string]bool{"proxy_configured": configured, "proxy_saved": saved})
++}
++
++func (s *Server) putProxySettings(w http.ResponseWriter, r *http.Request) {
++	if !allowProxySettingsWrite(w, r) {
++		return
++	}
++	if !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
++		respond(w, http.StatusUnsupportedMediaType, map[string]string{"error": "需要 application/json"})
++		return
++	}
++	var value proxySettingsFile
++	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&value); err != nil || decoder.Decode(new(any)) != io.EOF || !validProxySource(value.ProxyAPIURL) {
++		respond(w, http.StatusBadRequest, map[string]string{"error": "需要有效的 HTTP(S) 或 SOCKS5 代理地址，长度不得超过 4096 字节"})
++		return
++	}
++	if err := s.persistProxySource(value.ProxyAPIURL); err != nil {
++		respond(w, http.StatusInternalServerError, map[string]string{"error": "无法保存本地代理配置；请检查配置目录和文件权限"})
++		return
++	}
++	s.respondProxySettings(w)
++}
++
++func (s *Server) deleteProxySettings(w http.ResponseWriter, r *http.Request) {
++	if !allowProxySettingsWrite(w, r) {
++		return
++	}
++	if err := s.removeProxySource(); err != nil {
++		respond(w, http.StatusInternalServerError, map[string]string{"error": "无法删除本地代理配置；请检查配置目录和文件权限"})
++		return
++	}
++	s.respondProxySettings(w)
++}
+--- /dev/null
++++ b/internal/server/proxy_settings_test.go
+@@ -0,0 +1,258 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++)
++
++const settingsFixtureSource = "https://proxy.example.test/api?token=FIXTURE-PROXY-SOURCE-SECRET"
++const settingsFixtureFallback = "https://environment.example.test/api?token=FIXTURE-ENV-SOURCE-SECRET"
++
++func settingsTempDir(t *testing.T) string {
++	t.Helper()
++	dir := t.TempDir()
++	if err := os.Chmod(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	return dir
++}
++
++func settingsRequest(h http.Handler, method, body string) *httptest.ResponseRecorder {
++	r := httptest.NewRequest(method, "http://127.0.0.1/api/settings/proxy", strings.NewReader(body))
++	r.RemoteAddr = "127.0.0.1:12345"
++	r.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++	return w
++}
++
++func settingsBody(source string) string {
++	body, _ := json.Marshal(proxySettingsFile{ProxyAPIURL: source})
++	return string(body)
++}
++
++func assertSettingsReply(t *testing.T, w *httptest.ResponseRecorder, configured, saved bool) {
++	t.Helper()
++	var value map[string]any
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &value) != nil || len(value) != 2 || value["proxy_configured"] != configured || value["proxy_saved"] != saved {
++		t.Fatalf("unexpected settings response: status=%d body=%s", w.Code, w.Body.String())
++	}
++	if strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), "example.test") {
++		t.Fatal("saved source exposed in settings response")
++	}
++}
++
++func TestProxySettingsSaveRestartDelete(t *testing.T) {
++	path := filepath.Join(settingsTempDir(t), "private", "proxy-source.json")
++	cfg := Config{ProxySettingsPath: path, ProxyAPIURL: settingsFixtureFallback}
++	s := New(cfg)
++	assertSettingsReply(t, settingsRequest(s.Handler(), "PUT", settingsBody(settingsFixtureSource)), true, true)
++	if s.proxySource() != settingsFixtureSource {
++		t.Fatal("saved source did not override environment fallback")
++	}
++	for _, check := range []struct {
++		path string
++		mode os.FileMode
++	}{{path, 0600}, {filepath.Dir(path), 0700}} {
++		info, err := os.Stat(check.path)
++		if err != nil || info.Mode().Perm() != check.mode {
++			t.Fatalf("incorrect private file/directory permissions: %v", err)
++		}
++	}
++	restarted := New(cfg)
++	if restarted.proxySource() != settingsFixtureSource {
++		t.Fatal("saved source did not survive a new server instance")
++	}
++	config := request(t, restarted.Handler(), "GET", "/api/config", "")
++	if strings.Contains(config.Body.String(), "SECRET") || strings.Contains(config.Body.String(), "proxy.example.test") {
++		t.Fatal("saved source leaked through config")
++	}
++	var fields map[string]any
++	if err := json.Unmarshal(config.Body.Bytes(), &fields); err != nil || fields["proxy_saved"] != true {
++		t.Fatal("config did not report the saved flag")
++	}
++	assertSettingsReply(t, settingsRequest(restarted.Handler(), "DELETE", ""), true, false)
++	if restarted.proxySource() != settingsFixtureFallback {
++		t.Fatal("deleting saved source did not restore immutable environment fallback")
++	}
++	if _, err := os.Stat(path); !os.IsNotExist(err) {
++		t.Fatal("settings file still present after deletion")
++	}
++	assertSettingsReply(t, settingsRequest(restarted.Handler(), "DELETE", ""), true, false)
++	if configured, saved, _ := New(Config{ProxySettingsPath: path}).proxySettingsStatus(); configured || saved {
++		t.Fatal("deleted preference survived restart")
++	}
++}
++
++func TestProxySettingsValidation(t *testing.T) {
++	s := New(Config{ProxySettingsPath: filepath.Join(settingsTempDir(t), "proxy-source.json")})
++	for _, body := range []string{
++		`{`, `{}`, `null`, `{"proxy_api_url":null}`, `{"proxy_api_url":""}`,
++		`{"proxy_api_url":"ftp://proxy.example.test"}`, `{"proxy_api_url":"https://proxy.example.test/#fragment"}`,
++		`{"proxy_api_url":"https://proxy.example.test/path with spaces"}`, `{"proxy_api_url":"https:///no-host"}`,
++		`{"proxy_api_url":"https://proxy.example.test","unknown":true}`,
++		settingsBody(settingsFixtureSource) + ` {}`, settingsBody("https://proxy.example.test/" + strings.Repeat("x", 4096)),
++		strings.Repeat("x", 9000),
++	} {
++		w := settingsRequest(s.Handler(), "PUT", body)
++		if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "SECRET") {
++			t.Fatalf("invalid input accepted or echoed: status=%d", w.Code)
++		}
++	}
++	for _, source := range []string{settingsFixtureSource, "http://proxy.example.test/api?num=1", "socks5://user:fixture-password@127.0.0.1:1080", "socks5h://127.0.0.1:1080"} {
++		assertSettingsReply(t, settingsRequest(s.Handler(), "PUT", settingsBody(source)), true, true)
++	}
++	r := httptest.NewRequest("PUT", "http://localhost/api/settings/proxy", strings.NewReader(settingsBody(settingsFixtureSource)))
++	r.RemoteAddr = "127.0.0.1:12345"
++	w := httptest.NewRecorder()
++	s.Handler().ServeHTTP(w, r)
++	if w.Code != http.StatusUnsupportedMediaType {
++		t.Fatal("missing JSON content type accepted")
++	}
++}
++
++func TestProxySettingsLocalAndSameOriginOnly(t *testing.T) {
++	s := New(Config{ProxySettingsPath: filepath.Join(settingsTempDir(t), "proxy-source.json")})
++	for _, test := range []struct {
++		host, peer, origin string
++		status             int
++	}{
++		{"127.0.0.1:8080", "127.0.0.1:12345", "http://127.0.0.1:8080", 200},
++		{"localhost:8080", "127.0.0.1:12345", "", 200},
++		{"[::1]:8080", "[::1]:12345", "http://[::1]:8080", 200},
++		{"attacker.example.test:8080", "127.0.0.1:12345", "", 403},
++		{"127.0.0.1:8080", "192.0.2.1:12345", "", 403},
++		{"127.0.0.1:8080", "127.0.0.1:12345", "http://evil.example.test", 403},
++		{"127.0.0.1:8080", "127.0.0.1:12345", "https://127.0.0.1:8080", 403},
++		{"127.0.0.1:8080", "127.0.0.1:12345", "http://127.0.0.1:8080/path", 403},
++	} {
++		for _, method := range []string{"PUT", "DELETE"} {
++			r := httptest.NewRequest(method, "http://"+test.host+"/api/settings/proxy", strings.NewReader(settingsBody(settingsFixtureSource)))
++			r.RemoteAddr = test.peer
++			r.Header.Set("Content-Type", "application/json")
++			r.Header.Set("Origin", test.origin)
++			w := httptest.NewRecorder()
++			s.Handler().ServeHTTP(w, r)
++			if w.Code != test.status {
++				t.Fatalf("%s host=%s origin=%s returned %d, want %d", method, test.host, test.origin, w.Code, test.status)
++			}
++		}
++	}
++}
++
++func TestProxySettingsInvalidFilesAndFailureVisibility(t *testing.T) {
++	for _, kind := range []string{"invalid_json", "unknown_field", "insecure_file", "symlink", "directory", "oversized_file", "insecure_directory"} {
++		t.Run(kind, func(t *testing.T) {
++			root := settingsTempDir(t)
++			path := filepath.Join(root, "proxy-source.json")
++			body := settingsBody(settingsFixtureSource)
++			switch kind {
++			case "invalid_json":
++				body = "FIXTURE-INVALID-FILE-SECRET"
++			case "unknown_field":
++				body = `{"proxy_api_url":"https://proxy.example.test","unknown":true}`
++			case "oversized_file":
++				body += strings.Repeat(" ", 9000)
++			}
++			if kind == "symlink" {
++				target := filepath.Join(root, "unrelated-secret")
++				if err := os.WriteFile(target, []byte(body), 0600); err != nil {
++					t.Fatal(err)
++				}
++				if err := os.Symlink(target, path); err != nil {
++					t.Fatal(err)
++				}
++			} else if kind == "directory" {
++				if err := os.Mkdir(path, 0700); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if kind == "insecure_file" {
++				if err := os.Chmod(path, 0644); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if kind == "insecure_directory" {
++				if err := os.Chmod(root, 0755); err != nil {
++					t.Fatal(err)
++				}
++				defer os.Chmod(root, 0700)
++			}
++			s := New(Config{ProxySettingsPath: path, ProxyAPIURL: settingsFixtureFallback})
++			configured, saved, message := s.proxySettingsStatus()
++			if !configured || saved || message == "" || s.proxySource() != settingsFixtureFallback {
++				t.Fatal("unsafe file was used, fallback lost, or load error hidden")
++			}
++			w := request(t, s.Handler(), "GET", "/api/config", "")
++			if strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), root) || !strings.Contains(w.Body.String(), "proxy_settings_error") {
++				t.Fatal("load failure leaked details or was hidden")
++			}
++			if kind == "symlink" || kind == "directory" || kind == "insecure_directory" {
++				for _, method := range []string{"PUT", "DELETE"} {
++					w := settingsRequest(s.Handler(), method, settingsBody(settingsFixtureSource))
++					if w.Code != 500 || strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), root) {
++						t.Fatalf("unsafe destination did not fail safely: %d", w.Code)
++					}
++				}
++			} else {
++				assertSettingsReply(t, settingsRequest(s.Handler(), "PUT", settingsBody(settingsFixtureSource)), true, true)
++				if _, _, message := s.proxySettingsStatus(); message != "" {
++					t.Fatal("successful repair retained load error")
++				}
++			}
++		})
++	}
++	root := settingsTempDir(t)
++	blocker := filepath.Join(root, "FIXTURE-PATH-SECRET")
++	if err := os.WriteFile(blocker, []byte("not a directory"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	s := New(Config{ProxySettingsPath: filepath.Join(blocker, "proxy-source.json")})
++	for _, method := range []string{"PUT", "DELETE"} {
++		w := settingsRequest(s.Handler(), method, settingsBody(settingsFixtureSource))
++		if w.Code != 500 || strings.Contains(w.Body.String(), "SECRET") {
++			t.Fatalf("filesystem failure reported success or leaked: %d", w.Code)
++		}
++	}
++	if configured, saved, _ := s.proxySettingsStatus(); configured || saved {
++		t.Fatal("failed write mutated live source")
++	}
++}
++
++func TestProxySettingsConcurrentReadsAndWrites(t *testing.T) {
++	s := New(Config{ProxySettingsPath: filepath.Join(settingsTempDir(t), "private", "proxy-source.json"), ProxyAPIURL: settingsFixtureFallback})
++	h := s.Handler()
++	var workers sync.WaitGroup
++	for i := 0; i < 12; i++ {
++		workers.Add(1)
++		go func(i int) {
++			defer workers.Done()
++			for n := 0; n < 4; n++ {
++				method := "PUT"
++				if i%2 == 0 {
++					method = "DELETE"
++				}
++				if w := settingsRequest(h, method, settingsBody(settingsFixtureSource)); w.Code != 200 {
++					t.Errorf("concurrent settings status=%d", w.Code)
++				}
++				s.proxySource()
++				s.proxySettingsStatus()
++				w := request(t, h, "GET", "/api/config", "")
++				if w.Code != 200 || strings.Contains(w.Body.String(), "SECRET") {
++					t.Error("unsafe concurrent config response")
++				}
++			}
++		}(i)
++	}
++	workers.Wait()
++}
+--- a/internal/server/web/index.html
++++ b/internal/server/web/index.html
+@@ -29,7 +29,7 @@
+           <form id="run-form">
+             <div class="field"><label for="run-mode">运行模式</label><select id="run-mode" name="mode"><option value="proxy_test">代理链路测试</option><option value="account_verification" selected>设备注册 + 账号验证</option></select><p class="field-help" id="mode-help">代理测试模式保持现有 Go 核心逻辑不变。</p></div>
+             <div class="config-device-inventory verification-only" id="config-device-inventory"><div class="inventory-title"><span>设备库存</span><small id="config-device-source">正在读取本地设备</small></div><div class="inventory-values"><span title="已注册且未退役的本地记录，包含使用中设备，不代表在线探测结果">可用<strong id="config-device-available">0</strong></span><span title="当前未被任务占用的设备">空闲<strong id="config-device-idle">0</strong></span><span>已注册<strong id="config-device-registered">0</strong></span><span>使用中<strong id="config-device-in-use">0</strong></span><span>注册中<strong id="config-device-registering">0</strong></span></div><p class="inventory-help">可用包含使用中，空闲才是未占用；本地记录不等于在线检测结果。</p></div>
+-            <div class="field"><label for="proxy-url">代理来源 <span class="required" aria-hidden="true">*</span></label><div class="secret-input"><input id="proxy-url" name="proxy_api_url" type="password" placeholder="代理 API URL 或 socks5://…" autocomplete="off" spellcheck="false" required aria-describedby="proxy-help"><button id="toggle-secret" class="secret-toggle" type="button" aria-label="显示代理来源" aria-pressed="false">显示</button></div><p class="field-help" id="proxy-help">支持返回代理的 API，或直接填写 SOCKS5 地址。敏感信息不会保存到浏览器。</p></div>
++            <div class="field"><label for="proxy-url">代理来源 <span class="required" aria-hidden="true">*</span></label><div class="secret-input"><input id="proxy-url" name="proxy_api_url" type="password" placeholder="代理 API URL 或 socks5://…" autocomplete="off" spellcheck="false" required aria-describedby="proxy-help proxy-save-status"><button id="toggle-secret" class="secret-toggle" type="button" aria-label="显示代理来源" aria-pressed="false">显示</button></div><div class="proxy-save-actions"><button id="save-proxy" class="button button-secondary" type="button">保存到本机</button><button id="forget-proxy" class="button button-secondary" type="button" hidden>删除已保存配置</button></div><p class="proxy-save-status" id="proxy-save-status" role="status" aria-live="polite">尚未保存；保存后刷新页面不必重复填写。</p><p class="field-help" id="proxy-help">支持返回代理的 API，或直接填写 SOCKS5 地址。敏感信息不会保存到浏览器。</p></div>
+             <div class="proxy-only"><div class="field"><label for="target-url">目标地址</label><input id="target-url" name="target_url" type="url" value="https://www.google.com/" required spellcheck="false"><p class="field-help">默认请求 Google 页面，返回码来自服务端经 SOCKS5 的真实 HTTP 响应。</p></div></div>
+             <div class="verification-only" hidden><div class="field"><label for="accounts-file">账号文件</label><label class="file-drop" for="accounts-file"><strong>点击选择 .txt 文件</strong><span>每行：账号----密码</span></label><input id="accounts-file" class="file-input" type="file" accept=".txt,text/plain"><p class="field-help" id="accounts-file-note">文件条数不设业务上限；下方只预览前 10 条，完整文件仍会提交。</p></div><div class="field"><label for="accounts-input">账号列表 / 文件预览</label><textarea id="accounts-input" rows="7" placeholder="手动输入时每行一条；导入文件仅预览前 10 条" spellcheck="false" autocomplete="off"></textarea><p class="field-help">密码仅保存在当前 Go 任务内存中，不写入设备状态、结果或日志。</p></div></div>
+             <div class="field-grid"><div class="field proxy-only"><label for="total">总请求数</label><input id="total" name="total" type="number" min="1" max="10000" step="1" value="1000" required inputmode="numeric"></div><div class="field"><label for="concurrency">并发数</label><input id="concurrency" name="concurrency" type="number" min="1" max="4000" step="1" value="1000" required inputmode="numeric"></div></div>
+@@ -62,8 +62,15 @@
+               <div><span>不存在</span><strong id="verdict-missing">0</strong></div>
+               <div><span>需要真机</span><strong id="verdict-mac">0</strong></div>
+               <div><span>超时</span><strong id="verdict-timeout">0</strong></div>
+-              <div><span>其他</span><strong id="verdict-other">0</strong></div>
++              <div class="other-card"><button id="verdict-other-button" type="button" aria-expanded="false" aria-controls="other-details"><span>其他 · 查看明细 <span aria-hidden="true">↗</span></span><strong id="verdict-other">0</strong></button></div>
+             </div>
++            <section class="other-details" id="other-details" hidden aria-labelledby="other-details-title">
++              <div class="other-details-heading"><h3 id="other-details-title">“其他”包含什么？</h3><button id="filter-other" class="button button-secondary" type="button">仅看其他结果 ↓</button></div>
++              <p>这是未单列卡片的结果合集，不等于全部失败。点击下面的分类查看对应记录；未知状态保留原始代码，不猜测原因。</p>
++              <div class="other-breakdown" id="other-breakdown"></div>
++              <div class="other-filter-row"><label for="other-detail-filter">细分类别</label><select id="other-detail-filter"><option value="all">全部其他类别</option></select></div>
++              <p id="other-count-note" role="status"></p>
++            </section>
+             <div class="device-strip" id="run-device-stats" hidden aria-label="本轮设备实时状态">
+               <div class="device-available"><span><i aria-hidden="true"></i>当前可用</span><strong id="device-available">0</strong></div>
+               <div><span>空闲</span><strong id="device-idle">0</strong></div>
+@@ -78,7 +85,7 @@
+           </section>
+ 
+           <section class="panel results" aria-labelledby="results-title">
+-            <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option></select><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
++            <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option><option value="verdict:other">其他结果（按结论）</option></select><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
+             <div class="table-scroll"><table><thead><tr><th scope="col" id="col-item">请求</th><th scope="col" id="col-status">状态</th><th scope="col">尝试</th><th scope="col">HTTP</th><th scope="col">耗时</th><th scope="col" id="col-resource">代理端点</th><th scope="col">错误 / 说明</th></tr></thead><tbody id="task-body"></tbody></table><div class="empty-state" id="empty-state"><div class="empty-icon" aria-hidden="true"><span></span><span></span><span></span></div><h3>等待第一次运行</h3><p>填写代理来源并开始执行，真实请求会出现在这里。</p></div></div>
+             <div class="pagination"><span id="page-description">每页 50 条</span><div><button id="previous-page" class="page-button" type="button" disabled aria-label="上一页">上一页</button><span id="page-number">0 / 0</span><button id="next-page" class="page-button" type="button" disabled aria-label="下一页">下一页</button></div></div>
+           </section>
+--- a/internal/server/web/app.js
++++ b/internal/server/web/app.js
+@@ -15,6 +15,7 @@
+     verification_code: '验证码', security_repair: '安全修复', repair_unspecified: '待细分',
+     timeout: '超时', error: '错误', web_error: 'Web 复核错误',
+   };
++  const PRIMARY_VERDICTS = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
+   const RUN_LABELS = {running: '进行中', completed: '已完成', canceled: '已取消'};
+   const form = $('run-form');
+   const commonFields = ['run-mode', 'proxy-url', 'concurrency', 'timeout', 'attempts'];
+@@ -34,10 +35,69 @@
+   let updatingAccountPreview = false;
+   let speedSamples = [];
+   let deviceInventoryBusy = false;
++  let otherExpanded = false;
++  let proxySaving = false;
++  let proxySettingsRevision = 0;
++  let serverSaved = false;
++  let otherBreakdownSignature = '';
++  const otherCategoryNodes = new Map();
++  const expandedTaskDetails = new Set();
+ 
+   function count(value) { return Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0; }
+   function format(value) { return numberFormat.format(count(value)); }
+   function verificationMode() { return $('run-mode').value === 'account_verification'; }
++  function isOtherVerdict(code) { return typeof code === 'string' && code.length > 0 && !PRIMARY_VERDICTS.has(code); }
++  function renderOtherDetails() {
++    const verifying = currentRun && currentRun.mode === 'account_verification';
++    const entries = Object.entries(verifying ? currentRun.verification_statuses || {} : {})
++      .filter(([key, value]) => isOtherVerdict(key) && count(value) > 0)
++      .sort((a, b) => count(b[1]) - count(a[1]) || a[0].localeCompare(b[0]));
++    // Counts change on each poll; keep controls and their native focus/popup
++    // state intact unless the run or the set of categories actually changes.
++    const signature = JSON.stringify([currentRun && currentRun.id, entries.map(([key]) => key).sort()]);
++    if (signature !== otherBreakdownSignature) {
++      const previous = $('other-detail-filter').value;
++      otherCategoryNodes.clear();
++      const all = document.createElement('option');
++      all.value = 'all'; all.textContent = '全部其他类别';
++      $('other-detail-filter').replaceChildren(all);
++      const fragment = document.createDocumentFragment();
++      entries.forEach(([key]) => {
++        const name = VERIFICATION_LABELS[key] || '未识别状态';
++        const code = redact(key).slice(0, 120);
++        const button = document.createElement('button');
++        button.type = 'button'; button.className = 'other-category';
++        const label = document.createElement('span'); label.textContent = `${name} · ${code}`;
++        const amount = document.createElement('strong');
++        button.append(label, amount);
++        button.addEventListener('click', () => { $('other-detail-filter').value = key; filterOtherResults(); });
++        fragment.append(button);
++        const option = document.createElement('option'); option.value = key;
++        $('other-detail-filter').append(option);
++        otherCategoryNodes.set(key, {amount, option, name, code});
++      });
++      if (!entries.length) {
++        const empty = document.createElement('p'); empty.textContent = '当前没有“其他”结果。'; fragment.append(empty);
++      }
++      $('other-breakdown').replaceChildren(fragment);
++      $('other-detail-filter').value = entries.some(([key]) => key === previous) ? previous : 'all';
++      otherBreakdownSignature = signature;
++    }
++    entries.forEach(([key, value]) => {
++      const nodes = otherCategoryNodes.get(key);
++      nodes.amount.textContent = format(value);
++      nodes.option.textContent = `${nodes.name} (${nodes.code}) · ${format(value)}`;
++    });
++    const visible = verifying ? currentRun.tasks.filter(task => isOtherVerdict(task.verification_status)).length : 0;
++    const total = entries.reduce((sum, [, value]) => sum + count(value), 0);
++    $('other-count-note').textContent = `本轮汇总 ${format(total)} 条；当前快照可查看 ${format(visible)} 条。具体说明在下方记录中展开，数量不同表示快照明细不完整，不会补造记录。`;
++    $('other-details').hidden = !verifying || !otherExpanded;
++    $('verdict-other-button').setAttribute('aria-expanded', String(!$('other-details').hidden));
++  }
++  function filterOtherResults() {
++    $('status-filter').value = 'verdict:other'; page = 1; renderTasks();
++    $('results-title').scrollIntoView?.({behavior: 'smooth', block: 'start'});
++  }
+   function hourlySpeed(run, completed) {
+     const now = Date.now();
+     if (!speedSamples.length || speedSamples[0].runId !== run.id) speedSamples = [];
+@@ -119,7 +179,7 @@
+   }
+   function setFormState() {
+     const running = currentRun && currentRun.status === 'running';
+-    const busy = Boolean(running || submitting);
++    const busy = Boolean(running || submitting || proxySaving);
+     const verifying = verificationMode();
+     document.querySelectorAll('.proxy-only').forEach((element) => { element.hidden = verifying; });
+     document.querySelectorAll('.verification-only').forEach((element) => { element.hidden = !verifying; });
+@@ -133,14 +193,22 @@
+     verificationFields.forEach((id) => { $(id).disabled = busy || !verifying; });
+     $('target-url').required = !verifying;
+     $('total').required = !verifying;
++    $('proxy-url').required = !serverConfigured;
++    $('proxy-url').placeholder = serverConfigured ? '已配置代理来源，留空即可使用；可填新值替换' : '代理 API URL 或 socks5://…';
++    $('save-proxy').disabled = busy || !$('proxy-url').value.trim();
++    $('save-proxy').textContent = proxySaving ? '正在处理…' : '保存到本机';
++    $('forget-proxy').hidden = !serverSaved;
++    $('forget-proxy').disabled = busy;
+     $('accounts-input').required = verifying;
+-    $('toggle-secret').disabled = Boolean(running || submitting);
+-    $('start-button').disabled = Boolean(running || submitting);
++    $('toggle-secret').disabled = busy;
++    $('start-button').disabled = busy;
+     const amount = verifying ? accountLines().length : $('total').value;
+     $('start-label').textContent = submitting ? '正在创建任务…' : running ? '任务执行中' : verifying ? `开始验证 ${format(amount)} 条账号` : `开始 ${format(amount)} 路测试`;
+     $('mode-help').textContent = verifying ? (verifierAvailable ? '纯 Go：先复用或注册持久化设备，再执行 GSA SRP 验证；原代理测试路径不变。' : '纯 Go 验证运行时不可用。') : '代理测试模式保持现有 Go 核心逻辑不变。';
+     $('mode-chip').textContent = verifying ? '校验模型' : '代理测试';
+-    $('proxy-help').textContent = verifying ? '验证模式需要 HTTP(S) 代理领取接口；设备注册与公共头默认直连，可单独选择走代理。' : serverConfigured ? '已配置服务端代理接口，可留空。代理按池数量分批获取后复用，不会为每个请求重复调用接口。' : '支持返回代理的 API，或直接填写 SOCKS5 地址。敏感信息不会保存到浏览器。';
++    $('proxy-help').textContent = `${serverConfigured ? '已有代理配置，输入框可留空。' : ''}${verifying ? '此模式需要 HTTP(S) 代理领取接口；设备注册与公共头默认直连。' : '支持代理 API 或 SOCKS5 地址。'} 点击“保存到本机”后刷新或重启服务仍可使用；配置保存在本机权限受限文件，不写浏览器存储。`;
++    $('other-details').hidden = !verifying || !currentRun || currentRun.mode !== 'account_verification' || !otherExpanded;
++    $('verdict-other-button').setAttribute('aria-expanded', String(!$('other-details').hidden));
+     if (!currentRun) {
+       $('success-title').textContent = verifying ? '明确结论' : '成功';
+       $('failure-title').textContent = verifying ? '未明确 / 错误' : '失败';
+@@ -165,6 +233,7 @@
+       throw new Error('任务响应缺少 id 或 tasks，请检查服务版本。');
+     }
+     const wasRunningVerification = runningVerification();
++    if (!currentRun || currentRun.id !== snapshot.id) { otherExpanded = false; otherBreakdownSignature = ''; expandedTaskDetails.clear(); $('other-detail-filter').value = 'all'; }
+     currentRun = snapshot;
+     if (snapshot.status !== 'running') canceling = false;
+     renderOverview();
+@@ -202,8 +271,8 @@
+     $('verdict-missing').textContent = format(verdict('not_found'));
+     $('verdict-mac').textContent = format(verdict('need_mac'));
+     $('verdict-timeout').textContent = format(verdict('timeout'));
+-    const grouped = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
+-    $('verdict-other').textContent = format(Object.entries(verdicts).reduce((sum, [key, value]) => sum + (grouped.has(key) ? 0 : count(value)), 0));
++    $('verdict-other').textContent = format(Object.entries(verdicts).reduce((sum, [key, value]) => sum + (isOtherVerdict(key) ? count(value) : 0), 0));
++    renderOtherDetails();
+     const total = count(run.total);
+     const succeeded = count(run.succeeded);
+     const failed = count(run.failed);
+@@ -262,6 +331,10 @@
+     if (!currentRun) return [];
+     const filter = $('status-filter').value;
+     if (filter === 'all') return currentRun.tasks;
++    if (filter === 'verdict:other') {
++      const category = $('other-detail-filter').value || 'all';
++      return currentRun.mode === 'account_verification' ? currentRun.tasks.filter(task => isOtherVerdict(task.verification_status) && (category === 'all' || task.verification_status === category)) : [];
++    }
+     return currentRun.tasks.filter((task) => filter === 'active' ? ACTIVE_STATES.has(task.status) : task.status === filter);
+   }
+   function cell(text, className) {
+@@ -271,6 +344,8 @@
+     return td;
+   }
+   function renderTasks() {
++    const focusedDetailKey = document.activeElement?.closest?.('details[data-detail-key]')?.getAttribute('data-detail-key');
++    let restoreDetailFocus;
+     const verifying = currentRun && currentRun.mode === 'account_verification';
+     $('col-item').textContent = verifying ? '账号' : '请求';
+     $('col-status').textContent = verifying ? '验证结论' : '状态';
+@@ -302,7 +377,21 @@
+       const successDetail = currentRun.response_mode === 'status_only' ? 'HTTP 状态成功，未验证正文完整' : currentRun.response_mode === 'sample_body' ? '响应采样完成（最多64KiB）' : '请求已完成（历史条件）';
+       const detail = redact(verifying ? task.detail || task.error || '' : task.error || (task.status === 'succeeded' ? successDetail : ''));
+       const code = redact(task.error_code);
+-      const error = cell(`${code ? `[${code}] ` : ''}${detail || '—'}`, `error-cell${task.error ? ' has-error' : ''}`);
++      const error = cell('', `error-cell${task.error ? ' has-error' : ''}`);
++      const disclosure = document.createElement('details'); disclosure.className = 'result-detail';
++      const detailKey = `${currentRun.id}:${task.id}`;
++      disclosure.setAttribute('data-detail-key', detailKey);
++      disclosure.open = expandedTaskDetails.has(detailKey);
++      disclosure.addEventListener('toggle', () => {
++        if (disclosure.open) expandedTaskDetails.add(detailKey); else expandedTaskDetails.delete(detailKey);
++      });
++      const summary = document.createElement('summary');
++      if (focusedDetailKey === detailKey) restoreDetailFocus = summary;
++      const explanation = `${code ? `[${code}] ` : ''}${detail || '未提供详细说明'}`;
++      summary.textContent = `${explanation.slice(0, 90)}${explanation.length > 90 ? '…' : ''} · 展开`;
++      const body = document.createElement('div'); body.className = 'result-detail-body';
++      body.textContent = [verifying ? `原始结果：${redact(task.verification_status || '未提供')}` : '', `HTTP：${task.http_status || '无响应状态'}`, `错误码：${code || '未提供'}`, `说明：${detail || '服务端未提供更详细说明，不能据此推断具体原因。'}`].filter(Boolean).join('\n');
++      disclosure.append(summary, body); error.append(disclosure);
+       const timing=verifying ? null : task.timing;
+       const timingText=timing ? `SOCKS5建连 ${Number(timing.connect_ms||0).toFixed(1)} ms · TLS ${Number(timing.tls_ms||0).toFixed(1)} ms · 首字节等待 ${Number(timing.ttfb_ms||0).toFixed(1)} ms（无首字节时为0） · 完整响应头 ${timing.headers_ms === undefined ? '—' : Number(timing.headers_ms).toFixed(1)} ms · 正文读取 ${timing.body_read_ms === undefined ? '—' : Number(timing.body_read_ms).toFixed(1)} ms · 正文样本 ${timing.body_bytes === undefined ? '—' : format(timing.body_bytes)} 字节` : '';
+       error.title = `${error.textContent}${timingText ? ' | '+timingText : ''}`;
+@@ -310,6 +399,7 @@
+       fragment.append(row);
+     });
+     $('task-body').replaceChildren(fragment);
++    restoreDetailFocus?.focus?.({preventScroll: true});
+     $('empty-state').hidden = visible.length > 0;
+     const emptyTitle = $('empty-state').querySelector('h3');
+     const emptyDescription = $('empty-state').querySelector('p');
+@@ -347,7 +437,7 @@
+ 
+   form.addEventListener('submit', async (event) => {
+     event.preventDefault();
+-    if (submitting || (currentRun && currentRun.status === 'running')) return;
++    if (proxySaving || submitting || (currentRun && currentRun.status === 'running')) return;
+     if (!form.reportValidity()) return;
+     const proxySource = $('proxy-url').value.trim();
+     if (!proxySource && !serverConfigured) { showError('请填写代理 API URL 或 SOCKS5 地址。'); $('proxy-url').focus(); return; }
+@@ -395,6 +485,33 @@
+     $('toggle-secret').setAttribute('aria-label', reveal ? '隐藏代理来源' : '显示代理来源');
+     $('toggle-secret').setAttribute('aria-pressed', String(reveal));
+   });
++  async function updateSavedProxy(remove) {
++    if (proxySaving || submitting || (currentRun && currentRun.status === 'running')) return;
++    const value = $('proxy-url').value.trim();
++    if (!remove && !value) { $('proxy-save-status').textContent = '请先填写代理来源，再点击保存。'; return; }
++    proxySaving = true; setFormState();
++    proxySettingsRevision++;
++    $('proxy-save-status').textContent = remove ? '正在删除本机保存项…' : '正在保存到本机…';
++    try {
++      const options = remove ? {method: 'DELETE'} : {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({proxy_api_url: value})};
++      const result = await request('/api/settings/proxy', options);
++      serverConfigured = Boolean(result.proxy_configured); serverSaved = Boolean(result.proxy_saved);
++      if (!remove) {
++        $('proxy-url').value = ''; $('proxy-url').type = 'password';
++        $('toggle-secret').textContent = '显示'; $('toggle-secret').setAttribute('aria-pressed', 'false');
++        $('toggle-secret').setAttribute('aria-label', '显示代理来源');
++      }
++      $('proxy-save-status').textContent = remove ? (serverConfigured ? '已删除本机保存项；仍可使用服务启动时配置的代理来源。' : '已删除保存项。下次使用需重新填写并保存。') : '已保存到本机；刷新页面或重启服务后，输入框留空即可使用。';
++    } catch (error) {
++      $('proxy-save-status').textContent = `${remove ? '删除' : '保存'}失败：${redact(error.message)}`;
++    } finally { proxySaving = false; setFormState(); }
++  }
++  $('proxy-url').addEventListener('input', setFormState);
++  $('save-proxy').addEventListener('click', () => updateSavedProxy(false));
++  $('forget-proxy').addEventListener('click', () => updateSavedProxy(true));
++  $('verdict-other-button').addEventListener('click', () => { otherExpanded = !otherExpanded; renderOtherDetails(); });
++  $('filter-other').addEventListener('click', () => { $('other-detail-filter').value = 'all'; filterOtherResults(); });
++  $('other-detail-filter').addEventListener('change', filterOtherResults);
+   async function cancelCurrentRun() {
+     if (!currentRun || currentRun.status !== 'running' || canceling) return;
+     canceling = true;
+@@ -448,7 +565,15 @@
+     setFormState();
+     void refreshDeviceInventory();
+   });
+-  $('status-filter').addEventListener('change', () => { page = 1; renderTasks(); });
++  $('status-filter').addEventListener('change', () => {
++    if ($('status-filter').value === 'verdict:other') {
++      $('other-detail-filter').value = 'all';
++      if (verificationMode() && currentRun && currentRun.mode === 'account_verification') {
++        otherExpanded = true; renderOtherDetails();
++      }
++    }
++    page = 1; renderTasks();
++  });
+   $('previous-page').addEventListener('click', () => { page--; renderTasks(); });
+   $('next-page').addEventListener('click', () => { page++; renderTasks(); });
+   $('refresh-button').addEventListener('click', () => {
+@@ -466,6 +591,7 @@
+   window.addEventListener('pagehide', () => { requestGeneration++; stopPolling(); });
+ 
+   async function loadConfig() {
++    const proxyRevision = proxySettingsRevision;
+     try {
+       const config = await request('/api/config');
+       if (config.fd_limits && $('fd-note')) {
+@@ -474,7 +600,12 @@
+       }
+       if (Number.isInteger(config.default_proxy_ttl_seconds) && config.default_proxy_ttl_seconds >= 1 && config.default_proxy_ttl_seconds <= 86400) $('proxy-ttl').value = String(config.default_proxy_ttl_seconds);
+       if (['status_only', 'sample_body'].includes(config.default_response_mode)) $('response-mode').value = config.default_response_mode;
+-      serverConfigured = Boolean(config.proxy_configured);
++      // A config request begun before a save/delete must not undo its result.
++      if (proxyRevision === proxySettingsRevision && !proxySaving) {
++        serverConfigured = Boolean(config.proxy_configured);
++        serverSaved = Boolean(config.proxy_saved);
++        $('proxy-save-status').textContent = config.proxy_settings_error ? redact(config.proxy_settings_error) : serverSaved ? '已保存到本机；输入框留空即可使用，无需重复填写。' : serverConfigured ? '服务启动时已配置代理来源，输入框可留空。' : '尚未保存；填写后点击“保存到本机”。';
++      }
+       verifierAvailable = Boolean(config.verifier_available);
+       if (Number.isInteger(config.max_concurrency) && config.max_concurrency > 0) $('concurrency').max = String(config.max_concurrency);
+       if (Number.isInteger(config.max_total) && config.max_total > 0) $('total').max = String(config.max_total);
+@@ -488,8 +619,10 @@
+       setFormState();
+       void refreshDeviceInventory();
+     } catch (error) {
+-      serviceStatus(false, 'Go 服务暂不可用');
+-      showError(`无法读取配置：${error.message}。请确认服务已启动后刷新页面。`);
++      if (proxyRevision === proxySettingsRevision) {
++        serviceStatus(false, 'Go 服务暂不可用');
++        showError(`无法读取配置：${error.message}。请确认服务已启动后刷新页面。`);
++      }
+     }
+   }
+   renderTasks();
+--- a/internal/server/web/style.css
++++ b/internal/server/web/style.css
+@@ -25,3 +25,9 @@
+ .config-device-inventory{margin:-4px 0 18px;border:1px solid #dbeafe;border-radius:10px;background:#f8fbff;overflow:hidden}.inventory-title{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-bottom:1px solid #e5efff;color:#1e3a8a}.inventory-title span{font-size:.76rem;font-weight:700}.inventory-title small{color:#71809a;font-size:.65rem}.inventory-values{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}.inventory-values span{display:flex;flex-direction:column;gap:2px;padding:8px 7px;border-left:1px solid #e5efff;color:#7a879a;font-size:.62rem;text-align:center}.inventory-values span:first-child{border-left:0}.inventory-values strong{color:#1f3f78;font-size:.92rem;font-variant-numeric:tabular-nums}@media(max-width:520px){.inventory-values{grid-template-columns:repeat(5,minmax(48px,1fr))}.inventory-values span{padding:8px 3px;font-size:.58rem}.inventory-values strong{font-size:.85rem}}
+ 
+ .inventory-help{margin:0;padding:6px 10px;border-top:1px solid #e5efff;color:#71809a;font-size:.65rem;line-height:1.6}
++
++/* Read-only result disclosure and explicit, server-side proxy settings. */
++.proxy-save-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px}.proxy-save-actions .button{min-height:32px;padding:5px 10px;font-size:.74rem}.proxy-save-status{margin-top:7px;font-size:.73rem;line-height:1.6;color:#53657e;overflow-wrap:anywhere}.proxy-save-actions [hidden]{display:none}
++.verdict-grid>div.other-card{padding:0}.other-card>button{width:100%;height:100%;min-height:98px;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:10px;border:0;background:#f5f8ff;color:#101828;text-align:left;padding:15px 17px}.other-card>button:hover{background:#eaf1ff}.other-card>button>span{font-size:.75rem;color:#4169a5}.other-card>button>strong{font-size:1.85rem;line-height:1.2;font-variant-numeric:tabular-nums}.other-card button:focus-visible{outline:2px solid #2563eb;outline-offset:-3px}
++.other-details{order:5;margin:12px 20px 0;padding:16px;border:1px solid #bfdbfe;border-radius:10px;background:#f8fbff;min-width:0}.other-details[hidden]{display:none}.other-details-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.other-details h3{font-size:.95rem;color:#1e3a8a}.other-details p{font-size:.76rem;line-height:1.7;color:#64748b;margin-top:8px}.other-breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:12px}.other-category{display:flex;align-items:center;justify-content:space-between;gap:12px;background:white;border:1px solid #dbe5f3;border-radius:7px;padding:9px 11px;color:#334155;text-align:left}.other-category span{font-size:.76rem;overflow-wrap:anywhere;min-width:0}.other-category strong{font-size:1rem;color:#1d4ed8}.other-category:hover{border-color:#60a5fa;background:#eff6ff}.other-filter-row{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}.other-filter-row label{margin:0;color:#475569;font-size:.76rem}.other-filter-row select{width:auto;max-width:100%;min-width:180px;background:#fff;color:#334155;border-color:#cbd5e1;height:36px}
++.error-cell{white-space:normal;overflow:visible;max-width:380px;min-width:190px}.result-detail summary{cursor:pointer;font-size:.76rem;line-height:1.7;overflow-wrap:anywhere;color:#475569}.result-detail[open] summary{color:#2563eb}.result-detail-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8;font-size:.75rem;margin-top:8px;padding:10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;color:#334155}.result-detail-body::selection{background:#bfdbfe}@media(max-width:520px){.other-details{margin:10px 14px 0;padding:12px}.other-card>button{padding:13px 16px;min-height:92px}.other-breakdown{grid-template-columns:1fr}.error-cell{min-width:180px}}
+--- /dev/null
++++ b/scripts/ui_observability_test.cjs
+@@ -0,0 +1,307 @@
++'use strict';
++// Offline local DOM/response fixtures only: no account execution or real networking.
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const root = path.resolve(process.argv[2] || process.cwd());
++const PRIMARY = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
++const decode = text => String(text).replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
++
++function fixture() {
++  const ids = new Map();
++  let activeElement = null;
++  class Element {
++    constructor(tag = 'div', attrs = {}) {
++      this.tagName = String(tag).toUpperCase(); this.children = []; this.parentNode = null;
++      this.attrs = {}; this.listeners = {}; this.style = {}; this.dataset = {};
++      this._text = ''; this.value = ''; this.hidden = false; this.disabled = false; this.required = false;
++      this.checked = false; this.className = ''; this.type = ''; this.placeholder = '';
++      Object.entries(attrs).forEach(([key, value]) => this.setAttribute(key, value));
++      this.classList = {
++        contains: name => this.className.split(/\s+/).includes(name),
++        add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(' '); },
++        remove: (...names) => { this.className = this.className.split(/\s+/).filter(name => !names.includes(name)).join(' '); },
++        toggle: (name, force) => { const yes = force === undefined ? !this.classList.contains(name) : Boolean(force); if (yes) this.classList.add(name); else this.classList.remove(name); return yes; },
++      };
++    }
++    setAttribute(name, value = '') {
++      const text = String(value); this.attrs[name] = text;
++      if (name === 'id') { this.id = text; ids.set(text, this); }
++      if (name === 'class') this.className = text;
++      if (['value', 'type', 'placeholder', 'name', 'title'].includes(name)) this[name] = text;
++      if (['hidden', 'disabled', 'required', 'checked', 'open'].includes(name)) this[name] = true;
++      if (name.startsWith('data-')) this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = text;
++    }
++    getAttribute(name) { return Object.hasOwn(this.attrs, name) ? this.attrs[name] : null; }
++    removeAttribute(name) { delete this.attrs[name]; if (['hidden', 'disabled', 'required', 'checked', 'open'].includes(name)) this[name] = false; }
++    addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
++    async fire(name, extra = {}) {
++      const event = {target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...extra};
++      for (const fn of this.listeners[name] || []) await fn(event);
++    }
++    click() { return this.fire('click'); }
++    focus() { this.focused = true; activeElement = this; }
++    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
++    closest(selector) { for (let node = this; node; node = node.parentNode) if (node.matches(selector)) return node; return null; }
++    scrollIntoView() { this.scrolled = true; }
++    reportValidity() { return true; }
++    append(...children) {
++      for (let child of children) {
++        if (child === null || child === undefined) continue;
++        if (typeof child !== 'object') { const text = new Element('#text'); text._text = String(child); child = text; }
++        if (child.tagName === '#FRAGMENT') { this.append(...child.children); continue; }
++        child.parentNode = this; this.children.push(child);
++      }
++    }
++    appendChild(child) { this.append(child); return child; }
++    replaceChildren(...children) { this.children = []; this._text = ''; this.append(...children); }
++    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); }
++    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
++    set textContent(value) { this._text = String(value ?? ''); this.children = []; }
++    get innerHTML() { return this.textContent; }
++    set innerHTML(value) { this.children = []; this._text = ''; parse(String(value), this); }
++    get options() { return this.children.filter(child => child.tagName === 'OPTION'); }
++    matches(selector) {
++      if (selector.includes(',')) return selector.split(',').some(part => this.matches(part.trim()));
++      if (selector.startsWith('#')) return this.id === selector.slice(1);
++      if (selector.startsWith('.')) return this.className.split(/\s+/).includes(selector.slice(1));
++      const match = selector.match(/^([\w-]+)?(?:\[([\w-]+)(?:=["']?([^"'\]]+)["']?)?\])?$/);
++      if (!match) return false;
++      return (!match[1] || this.tagName.toLowerCase() === match[1].toLowerCase()) && (!match[2] || (Object.hasOwn(this.attrs, match[2]) && (match[3] === undefined || this.attrs[match[2]] === match[3])));
++    }
++    querySelectorAll(selector) {
++      const result = [];
++      for (const child of this.children) { if (child.matches(selector)) result.push(child); result.push(...child.querySelectorAll(selector)); }
++      return result;
++    }
++    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
++  }
++  function parse(html, host) {
++    const stack = [host], voidTags = new Set(['meta', 'link', 'input', 'br', 'hr', 'img', 'source', 'area', 'base', 'embed', 'wbr']);
++    for (const match of html.matchAll(/<!--[\s\S]*?-->|<![^>]*>|<\/?[\w-]+\b[^>]*>|[^<]+/g)) {
++      const token = match[0]; if (token.startsWith('<!')) continue;
++      if (token.startsWith('</')) { const tag = token.match(/^<\/([\w-]+)/)[1].toUpperCase(); while (stack.length > 1) { const last = stack.pop(); if (last.tagName === tag) break; } continue; }
++      if (token.startsWith('<')) {
++        const tag = token.match(/^<([\w-]+)/)[1], attrs = {};
++        for (const attr of token.slice(tag.length + 1, -1).matchAll(/([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) attrs[attr[1]] = decode(attr[2] ?? attr[3] ?? attr[4] ?? '');
++        const node = new Element(tag, attrs); stack.at(-1).append(node);
++        if (!voidTags.has(tag.toLowerCase()) && !token.endsWith('/>')) stack.push(node);
++      } else { const node = new Element('#text'); node._text = decode(token); stack.at(-1).append(node); }
++    }
++  }
++  const doc = new Element('#document');
++  parse(fs.readFileSync(path.join(root, 'internal/server/web/index.html'), 'utf8'), doc);
++  for (const select of doc.querySelectorAll('select')) { const option = select.options.find(node => Object.hasOwn(node.attrs, 'selected')) || select.options[0]; if (option) select.value = option.value; }
++  const get = id => { assert.ok(ids.has(id), `missing DOM id ${id}`); return ids.get(id); };
++  get('run-mode').value = 'account_verification'; get('status-filter').value = 'all';
++  get('total').value = '1'; get('accounts-input').value = '';
++  const requests = [], storageWrites = [];
++  let handler = async (url) => {
++    if (url === '/api/config') return {proxy_configured: false, proxy_saved: false, verifier_available: true};
++    if (url === '/api/devices') return {available: 0, idle: 0, registered: 0, in_use: 0, registering: 0, source: 'persistent_store'};
++    throw new Error(`unexpected offline fixture request ${url}`);
++  };
++  const storage = {getItem() { return null; }, setItem(key, value) { storageWrites.push([key, value]); }, removeItem() {}, clear() {}};
++  const window = {addEventListener() {}, localStorage: storage, sessionStorage: storage, scrollTo() {}};
++  const context = {Intl, Date, console, AbortController, AbortSignal, URL, URLSearchParams, window,
++    localStorage: storage, sessionStorage: storage,
++    document: {hidden: false, get activeElement() { return activeElement; }, getElementById: get, addEventListener() {}, querySelectorAll: selector => doc.querySelectorAll(selector), querySelector: selector => doc.querySelector(selector), createDocumentFragment: () => new Element('#fragment'), createElement: tag => new Element(tag)},
++    setTimeout() { return 1; }, clearTimeout() {}, setInterval() {},
++    fetch: async (url, options = {}) => {
++      requests.push({url: String(url), ...options});
++      const response = await handler(String(url), options);
++      if (response && Object.hasOwn(response, 'fixtureStatus')) return {ok: response.fixtureStatus >= 200 && response.fixtureStatus < 300, status: response.fixtureStatus, json: async () => response.body};
++      return {ok: true, status: 200, json: async () => response};
++    },
++  };
++  context.Option = function(text, value) { const option = new Element('option', {value}); option.textContent = text; return option; };
++  const marker = '  renderTasks();\n  void loadConfig();';
++  let source = fs.readFileSync(path.join(root, 'internal/server/web/app.js'), 'utf8');
++  assert.ok(source.includes(marker), 'test bootstrap marker missing');
++  source = source.replace(marker, '  globalThis.observabilityUI = {setSnapshot, filteredTasks, renderTasks, setFormState, loadConfig, redact};\n  return;');
++  vm.runInNewContext(source, context, {filename: path.join(root, 'internal/server/web/app.js')});
++  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
++  return {ui: context.observabilityUI, get, doc, requests, storageWrites,
++    handler(fn) { handler = fn; }, async click(id) { await get(id).fire('click'); await settle(); }, settle,
++    selectedIDs() { return Array.from(context.observabilityUI.filteredTasks(), task => task.id).join(','); }};
++}
++function run(overrides = {}) {
++  return {id: 'offline-ui-run', mode: 'account_verification', status: 'running', phase: 'verifying_accounts',
++    tasks: [], total: 7, concurrency: 1, completed: 6, succeeded: 3, failed: 3, canceled: 0,
++    started_at: '2026-11-28T00:00:00Z', verification_statuses: {}, ...overrides};
++}
++function mixed() {
++  const statuses = ['valid', 'timeout', 'error', 'needs_setup', 'future_status', 'error', ''];
++  return run({verification_statuses: {valid: 1, timeout: 1, error: 2, needs_setup: 1, future_status: 1},
++    tasks: statuses.map((code, index) => ({id: index + 1, account: `fixture-${index + 1}`, status: index === 6 ? 'queued' : ['valid', 'needs_setup', 'future_status'].includes(code) ? 'succeeded' : 'failed', verification_status: code, detail: code, attempt: 1}))});
++}
++const scenarios = {
++  async 'other count expands into raw-code breakdown and collapses'() {
++    const f = fixture(); f.ui.setSnapshot(mixed());
++    assert.equal(f.get('verdict-other').textContent, '4');
++    assert.equal(f.get('other-details').hidden, true);
++    await f.click('verdict-other-button'); assert.equal(f.get('other-details').hidden, false);
++    const text = f.get('other-breakdown').textContent;
++    for (const code of ['error', 'needs_setup', 'future_status']) assert.ok(text.includes(code), `breakdown must retain raw status ${code}`);
++    assert.match(text, /2/); assert.match(text, /1/);
++    await f.click('verdict-other-button'); assert.equal(f.get('other-details').hidden, true);
++    assert.equal(f.requests.length, 0, 'expanding local counts must not start any request');
++  },
++  async 'other filter includes mixed conclusive errors and unknown without dropping records'() {
++    const f = fixture(); f.ui.setSnapshot(mixed()); await f.click('filter-other');
++    assert.equal(f.get('status-filter').value, 'verdict:other');
++    assert.equal(f.selectedIDs(), '3,4,5,6');
++    assert.equal(f.ui.filteredTasks().length, Number(f.get('verdict-other').textContent));
++  },
++  async 'other filter excludes empty pending statuses and every primary category'() {
++    const f = fixture(); const codes = [...PRIMARY, '', undefined, 'future_status'];
++    f.ui.setSnapshot(run({tasks: codes.map((code, index) => ({id: index + 1, status: 'queued', verification_status: code})), verification_statuses: {future_status: 1}}));
++    await f.click('filter-other'); assert.equal(f.selectedIDs(), String(codes.length));
++  },
++  async 'other detail selector filters individual raw codes and all restores full group'() {
++    const f = fixture(); f.ui.setSnapshot(mixed()); await f.click('filter-other');
++    const select = f.get('other-detail-filter');
++    select.value = 'needs_setup'; await select.fire('change'); await f.settle(); assert.equal(f.selectedIDs(), '4');
++    select.value = 'future_status'; await select.fire('change'); await f.settle(); assert.equal(f.selectedIDs(), '5');
++    select.value = 'all'; await select.fire('change'); await f.settle(); assert.equal(f.selectedIDs(), '3,4,5,6');
++  },
++  async 'count-only polling preserves other select options and category button identities'() {
++    const f = fixture(); f.ui.setSnapshot(mixed());
++    const select = f.get('other-detail-filter');
++    const options = new Map(select.options.map(option => [option.value, option]));
++    const button = f.get('other-breakdown').querySelectorAll('button').find(node => node.textContent.includes('error'));
++    assert.ok(button, 'error category button missing'); const amount = button.querySelector('strong');
++    select.value = 'needs_setup'; await select.fire('change'); select.focus();
++    f.ui.setSnapshot({...mixed(), verification_statuses: {valid: 1, timeout: 1, error: 3, needs_setup: 4, future_status: 10}});
++    for (const option of select.options) assert.ok(option === options.get(option.value), `count update rebuilt option ${option.value}`);
++    assert.ok(f.get('other-breakdown').querySelectorAll('button').find(node => node.textContent.includes('error')) === button, 'count update replaced category button');
++    assert.ok(button.querySelector('strong') === amount); assert.equal(amount.textContent, '3');
++    assert.equal(select.value, 'needs_setup'); assert.ok(options.get('future_status').textContent.includes('10'));
++    assert.equal(f.doc.contains(button), true); assert.equal(f.get('verdict-other').textContent, '17');
++  },
++  async 'manual top-level other selection clears hidden subtype and opens its controls'() {
++    const f = fixture(); f.ui.setSnapshot(mixed()); await f.click('verdict-other-button');
++    const select = f.get('other-detail-filter'); select.value = 'needs_setup'; await select.fire('change');
++    assert.equal(f.selectedIDs(), '4'); await f.click('verdict-other-button'); assert.equal(f.get('other-details').hidden, true);
++    const status = f.get('status-filter'); status.value = 'all'; await status.fire('change');
++    status.value = 'verdict:other'; await status.fire('change');
++    assert.equal(select.value, 'all', 'hidden subtype leaked into top-level other filter');
++    assert.equal(f.selectedIDs(), '3,4,5,6'); assert.equal(f.get('other-details').hidden, false);
++  },
++  async 'result details expose full text only through disclosure and redact sensitive fields'() {
++    const f = fixture(); const tail = 'END_FIXTURE_DETAIL';
++    const detail = `https://fixture_user:fixture_password_73@proxy-fixture.invalid/p?token=fixture_token_47 password=fixture_pass_69 ${'diagnostic-item '.repeat(35)}${tail}`;
++    f.ui.setSnapshot(run({tasks: [{id: 1, status: 'failed', verification_status: 'error', error_code: 'verification_error', detail, error: 'fixture error'}], verification_statuses: {error: 1}}));
++    const body = f.get('task-body'), disclosure = body.querySelector('details');
++    assert.ok(disclosure, 'error/detail cell must have details disclosure');
++    assert.ok(disclosure.querySelector('summary'), 'details must have an accessible summary');
++    assert.ok(disclosure.textContent.includes(tail), 'full detail was truncated before its end');
++    assert.ok(disclosure.textContent.includes('verification_error'), 'raw error code missing');
++    for (const secret of ['fixture_user', 'fixture_password_73', 'fixture_token_47', 'fixture_pass_69']) assert.ok(!body.textContent.includes(secret), `unredacted fixture secret ${secret}`);
++    assert.ok(body.textContent.includes('***'), 'redaction marker missing');
++  },
++  async 'expanded result survives same-run snapshot refresh but resets for a new run'() {
++    const f = fixture(); f.ui.setSnapshot(mixed());
++    const first = f.get('task-body').querySelector('details');
++    assert.ok(first, 'result disclosure missing');
++    first.open = true; await first.fire('toggle');
++    f.ui.setSnapshot(mixed());
++    assert.equal(f.get('task-body').querySelector('details').open, true, 'poll refresh unexpectedly collapsed an open result');
++    f.ui.setSnapshot({...mixed(), id: 'offline-ui-new-run'});
++    assert.equal(Boolean(f.get('task-body').querySelector('details').open), false, 'new run inherited an old run disclosure');
++  },
++  async 'refresh of saved config permits blank proxy and shows save state'() {
++    const f = fixture();
++    f.handler(async url => url === '/api/config' ? {proxy_configured: true, proxy_saved: true, verifier_available: true} : {available: 0, idle: 0, registered: 0});
++    await f.ui.loadConfig(); await f.settle();
++    assert.equal(f.get('proxy-url').required, false); assert.equal(f.get('proxy-url').value, '');
++    assert.ok(f.get('proxy-save-status').textContent.trim(), 'saved configuration status missing');
++    assert.equal(f.get('forget-proxy').disabled, false); assert.equal(f.storageWrites.length, 0);
++  },
++  async 'save sends only URL to local API then clears browser input without storage'() {
++    const f = fixture(); const url = 'https://proxy-fixture.invalid/pool?token=fixture_secret_81';
++    f.get('proxy-url').value = url;
++    f.handler(async (endpoint, options) => endpoint === '/api/settings/proxy' && options.method === 'PUT' ? {proxy_configured: true, proxy_saved: true} : endpoint === '/api/config' ? {proxy_configured: true, proxy_saved: true, verifier_available: true} : {available: 0, idle: 0, registered: 0});
++    await f.click('save-proxy'); const puts = f.requests.filter(item => item.url === '/api/settings/proxy' && item.method === 'PUT');
++    assert.equal(puts.length, 1, 'one explicit save must issue exactly one PUT');
++    const payload = JSON.parse(puts[0].body); assert.deepEqual(Object.keys(payload), ['proxy_api_url']); assert.equal(payload.proxy_api_url, url);
++    assert.equal(f.get('proxy-url').value, ''); assert.equal(f.get('proxy-url').required, false);
++    assert.equal(f.storageWrites.length, 0, 'proxy URL must not be saved to browser storage');
++    assert.ok(!f.doc.textContent.includes('fixture_secret_81'), 'save confirmation leaked credential');
++    assert.ok(!f.requests.some(item => item.url === '/api/runs'), 'saving must not start a task');
++  },
++  async 'forget uses DELETE and updates blank-input requirement when no fallback exists'() {
++    const f = fixture(); let configured = true;
++    f.handler(async (url, options) => {
++      if (url === '/api/settings/proxy' && options.method === 'DELETE') { configured = false; return {proxy_configured: false, proxy_saved: false}; }
++      if (url === '/api/config') return {proxy_configured: configured, proxy_saved: configured, verifier_available: true};
++      return {available: 0, idle: 0, registered: 0};
++    });
++    await f.ui.loadConfig(); await f.settle(); await f.click('forget-proxy');
++    const deletes = f.requests.filter(item => item.url === '/api/settings/proxy' && item.method === 'DELETE');
++    assert.equal(deletes.length, 1); assert.ok(!deletes[0].body, 'forget must not send secret URL back');
++    assert.equal(f.get('proxy-url').value, ''); assert.equal(f.get('proxy-url').required, true);
++    assert.equal(f.storageWrites.length, 0);
++  },
++  async 'forget respects configured server fallback returned by API'() {
++    const f = fixture(); let saved = true;
++    f.handler(async (url, options) => {
++      if (url === '/api/settings/proxy' && options.method === 'DELETE') { saved = false; return {proxy_configured: true, proxy_saved: false}; }
++      if (url === '/api/config') return {proxy_configured: true, proxy_saved: saved, verifier_available: true};
++      return {available: 0, idle: 0, registered: 0};
++    });
++    await f.ui.loadConfig(); await f.settle(); await f.click('forget-proxy');
++    assert.equal(f.get('proxy-url').required, false); assert.equal(f.storageWrites.length, 0);
++  },
++  async 'older config response cannot undo a successful explicit save'() {
++    const f = fixture(); let resolveConfig;
++    f.handler(async (url, options) => {
++      if (url === '/api/config') return new Promise(resolve => { resolveConfig = resolve; });
++      if (url === '/api/settings/proxy' && options.method === 'PUT') return {proxy_configured: true, proxy_saved: true};
++      return {available: 0, idle: 0, registered: 0};
++    });
++    const pending = f.ui.loadConfig();
++    f.get('proxy-url').value = 'https://proxy-fixture.invalid/pool?token=offline_race_fixture';
++    await f.click('save-proxy'); assert.equal(f.get('proxy-url').required, false);
++    resolveConfig({proxy_configured: false, proxy_saved: false, verifier_available: true}); await pending; await f.settle();
++    assert.equal(f.get('proxy-url').required, false, 'older config undid successful save');
++    assert.equal(f.get('forget-proxy').hidden, false, 'older config hid saved state');
++    assert.ok(!f.get('proxy-save-status').textContent.includes('尚未保存'), 'older config replaced save confirmation');
++  },
++  async 'older config response cannot resurrect an explicitly forgotten saved proxy'() {
++    const f = fixture(); let configCalls = 0, resolveConfig;
++    f.handler(async (url, options) => {
++      if (url === '/api/config') {
++        if (++configCalls === 1) return {proxy_configured: true, proxy_saved: true, verifier_available: true};
++        return new Promise(resolve => { resolveConfig = resolve; });
++      }
++      if (url === '/api/settings/proxy' && options.method === 'DELETE') return {proxy_configured: false, proxy_saved: false};
++      return {available: 0, idle: 0, registered: 0};
++    });
++    await f.ui.loadConfig(); await f.settle(); const pending = f.ui.loadConfig();
++    await f.click('forget-proxy'); assert.equal(f.get('proxy-url').required, true);
++    resolveConfig({proxy_configured: true, proxy_saved: true, verifier_available: true}); await pending; await f.settle();
++    assert.equal(f.get('proxy-url').required, true, 'older config resurrected forgotten state');
++    assert.equal(f.get('forget-proxy').hidden, true);
++  },
++  async 'save failure is visible and redacted without any task execution'() {
++    const f = fixture(); f.get('proxy-url').value = 'https://proxy-fixture.invalid/pool?token=fixture_secret_82';
++    f.handler(async () => ({fixtureStatus: 400, body: {error: 'rejected token=fixture_secret_82'}}));
++    await f.click('save-proxy');
++    const messages = [f.get('form-message'), f.get('proxy-save-status')];
++    assert.ok(messages.some(node => !node.hidden && node.textContent.trim()), 'save failure must be visible');
++    const text = messages.map(node => node.textContent).join(' ');
++    assert.ok(!text.includes('fixture_secret_82')); assert.match(text, /\*\*\*/);
++    assert.equal(f.storageWrites.length, 0); assert.ok(!f.requests.some(item => item.url === '/api/runs'));
++  },
++};
++(async () => {
++  let failed = 0;
++  for (const [name, test] of Object.entries(scenarios)) {
++    try { await test(); console.log(`PASS ${name}`); }
++    catch (error) { failed++; console.log(`FAIL ${name}: ${error.message}`); }
++  }
++  console.log(`RESULT ${Object.keys(scenarios).length - failed}/${Object.keys(scenarios).length} passed (offline local fixtures; no real networking)`);
++  process.exitCode = failed ? 1 : 0;
++})();
