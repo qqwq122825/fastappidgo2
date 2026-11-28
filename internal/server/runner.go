@@ -17,7 +17,7 @@ func (r *Run) execute(ctx context.Context, req Request) {
 		r.executeVerification(ctx, req)
 		return
 	}
-	defer close(r.done)
+	defer r.closeDone()
 	defer r.cancel()
 	// Sampling is process-wide CPU, not a fabricated per-goroutine value.
 	sampler := resources.New()

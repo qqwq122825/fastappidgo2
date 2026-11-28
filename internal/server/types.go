@@ -122,20 +122,35 @@ type Snapshot struct {
 	StartedAt            time.Time       `json:"started_at"`
 	FinishedAt           *time.Time      `json:"finished_at,omitempty"`
 	Tasks                []Task          `json:"tasks"`
+	TaskCount            int             `json:"task_count,omitempty"`
+	TaskOffset           int             `json:"task_offset,omitempty"`
+	TaskLimit            int             `json:"task_limit,omitempty"`
+	TaskPaged            bool            `json:"task_paged,omitempty"`
+	UploadURL            string          `json:"upload_url,omitempty"`
 }
 type Run struct {
 	mu                 sync.Mutex
+	doneOnce           sync.Once
 	state              Snapshot
 	cancel             context.CancelFunc
 	done               chan struct{}
 	executionStarted   time.Time
 	firstWaveStartedAt time.Time
 	verificationQueue  map[string][]int
+	queue              *verificationQueue
+	request            Request
+	ctx                context.Context
+	started            bool
 }
 
+func (r *Run) closeDone() { r.doneOnce.Do(func() { close(r.done) }) }
+
 func (r *Run) snapshot() Snapshot {
+	return r.snapshotPage(0, 50, "all", "")
+}
+
+func (r *Run) snapshotPage(offset, limit int, filter, verdict string) Snapshot {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	v := r.state
 	if r.state.VerificationStatus != nil {
 		v.VerificationStatus = make(map[string]int, len(r.state.VerificationStatus))
@@ -143,12 +158,40 @@ func (r *Run) snapshot() Snapshot {
 			v.VerificationStatus[key] = value
 		}
 	}
-	v.Tasks = make([]Task, len(r.state.Tasks))
-	copy(v.Tasks, r.state.Tasks)
-	for i := range v.Tasks {
-		v.Tasks[i].Attempts = append([]Attempt(nil), v.Tasks[i].Attempts...)
-		v.Tasks[i].AppleEC = cloneInt(v.Tasks[i].AppleEC)
-		v.Tasks[i].VerificationAttempts = cloneVerificationAttempts(v.Tasks[i].VerificationAttempts)
+	queue := r.queue
+	if queue == nil {
+		v.Tasks = make([]Task, len(r.state.Tasks))
+		copy(v.Tasks, r.state.Tasks)
+		for i := range v.Tasks {
+			v.Tasks[i].Attempts = append([]Attempt(nil), v.Tasks[i].Attempts...)
+			v.Tasks[i].AppleEC = cloneInt(v.Tasks[i].AppleEC)
+			v.Tasks[i].VerificationAttempts = cloneVerificationAttempts(v.Tasks[i].VerificationAttempts)
+		}
+	}
+	r.mu.Unlock()
+	if queue != nil {
+		summary, err := queue.summary(v.ID)
+		if err == nil {
+			v.Total = summary.Total
+			v.Completed = summary.Completed
+			v.Succeeded = summary.Succeeded
+			v.Failed = summary.Failed
+			v.Canceled = summary.Canceled
+			v.VerificationStatus = summary.VerificationStatus
+			if v.Status == "running" {
+				v.Active = summary.Active
+			}
+		}
+		tasks, total, err := queue.listTasks(v.ID, offset, limit, filter, verdict)
+		if err == nil {
+			v.Tasks = tasks
+			v.TaskCount = total
+			v.TaskOffset = max(0, offset)
+			v.TaskLimit = limit
+			v.TaskPaged = true
+		}
+		v.ResultFile = queue.path
+		return v
 	}
 	return v
 }

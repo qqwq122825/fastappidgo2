@@ -1,13 +1,11 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -60,21 +58,33 @@ func createVerificationAttemptRun(t *testing.T, provider string, root string, at
 
 func readVerificationAttemptJSONL(t *testing.T, path string) []map[string]any {
 	t.Helper()
-	f, err := os.Open(path)
+	q, err := openVerificationQueue(filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer q.db.Close()
 	var records []map[string]any
-	scan := bufio.NewScanner(f)
-	for scan.Scan() {
-		var v map[string]any
-		if err := json.Unmarshal(scan.Bytes(), &v); err != nil {
+	rows, err := q.db.Query(`SELECT attempt_history,total_elapsed_ms,verification_kind,verification_stage FROM verification_tasks ORDER BY job_id,seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var history []byte
+		var total int64
+		var kind, stage string
+		if err := rows.Scan(&history, &total, &kind, &stage); err != nil {
 			t.Fatal(err)
 		}
-		records = append(records, v)
+		var attempts any
+		if len(history) > 0 {
+			if err := json.Unmarshal(history, &attempts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		records = append(records, map[string]any{"attempt_history": attempts, "total_ms": float64(total), "kind": kind, "stage": stage})
 	}
-	if err := scan.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
 	return records

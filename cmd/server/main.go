@@ -30,7 +30,10 @@ func main() {
 		ProxySettingsPath: os.Getenv("PROXYFLOW_SETTINGS_PATH"),
 		DeviceRoot:        os.Getenv("VERIFIER_DEVICE_ROOT"),
 	})
-	srv := &http.Server{Addr: *addr, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	// Account files are streamed into the on-disk queue and may legitimately
+	// take much longer than an ordinary API request. Keep the header deadline
+	// for slowloris protection, while handlers enforce their own body limits.
+	srv := &http.Server{Addr: *addr, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatal(err)

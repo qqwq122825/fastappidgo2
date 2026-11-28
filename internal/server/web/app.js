@@ -21,7 +21,7 @@
   const PRIMARY_VERDICTS = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'timeout', 'valid', 'wrong_password']);
   const DEBUG_STATUSES = new Set(['running', 'completed', 'canceled']);
   const DEBUG_VERDICTS = new Set(Object.keys(VERIFICATION_LABELS));
-  const RUN_LABELS = {running: '进行中', completed: '已完成', canceled: '已取消'};
+  const RUN_LABELS = {importing: '正在导入', running: '进行中', completed: '已完成', canceled: '已取消', failed: '已失败'};
   const form = $('run-form');
   const commonFields = ['run-mode', 'proxy-url', 'concurrency', 'timeout', 'attempts'];
   const proxyFields = ['target-url', 'total', 'proxy-count-input', 'response-mode', 'proxy-ttl'];
@@ -36,7 +36,7 @@
   let canceling = false;
   let serverConfigured = false;
   let verifierAvailable = false;
-  let importedAccounts = null;
+  let selectedAccountFile = null;
   let updatingAccountPreview = false;
   let speedSamples = [];
   let speedRunID = null;
@@ -111,7 +111,7 @@
     $('verdict-other-button').setAttribute('aria-expanded', String(!$('other-details').hidden));
   }
   function filterOtherResults() {
-    $('status-filter').value = 'verdict:other'; page = 1; renderTasks();
+    $('status-filter').value = 'verdict:other'; page = 1; refreshTaskPage();
     $('results-title').scrollIntoView?.({behavior: 'smooth', block: 'start'});
   }
   function resultClock() {
@@ -133,7 +133,7 @@
     if (speedRunID !== run.id) {
       speedRunID = run.id; speedClockKind = null; speedSamples = []; terminalTelemetry = null;
     }
-    if (run.status !== 'running') {
+    if (!runActive(run)) {
       speedSamples = [];
       if (!terminalTelemetry) {
         const elapsedMS = resultElapsedMS(run, true);
@@ -217,7 +217,7 @@
   }
   function normalizeAccountLines(value) { return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean); }
   function runningVerification() {
-    return Boolean(currentRun && currentRun.mode === 'account_verification' && currentRun.status === 'running');
+    return Boolean(currentRun && currentRun.mode === 'account_verification' && runActive(currentRun));
   }
   function renderDeviceStats(value, source) {
     const fields = {available: 'available', idle: 'idle', registered: 'registered', 'in-use': 'in_use', registering: 'registering'};
@@ -251,7 +251,8 @@
     catch (_) { if (stillCurrent()) $('config-device-source').textContent = '设备库存暂不可用'; }
     finally { deviceInventoryBusy = false; }
   }
-  function accountLines() { return importedAccounts || normalizeAccountLines($('accounts-input').value); }
+  function accountLines() { return normalizeAccountLines($('accounts-input').value); }
+  function runActive(run = currentRun) { return Boolean(run && (run.status === 'importing' || run.status === 'running')); }
   function redact(value) {
     return String(value || '')
       .replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/@]+)@/gi, '$1***@')
@@ -268,11 +269,12 @@
     $('service-label').textContent = label || (online ? 'Go 服务已连接' : '服务连接异常');
   }
   async function request(path, options = {}) {
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), 15000);
-    const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
+    const {timeoutMs = 15000, ...fetchOptions} = options;
+    const timeout = timeoutMs > 0 ? new AbortController() : null;
+    const timer = timeout ? setTimeout(() => timeout.abort(), timeoutMs) : null;
+    const signal = timeout ? (fetchOptions.signal ? AbortSignal.any([fetchOptions.signal, timeout.signal]) : timeout.signal) : fetchOptions.signal;
     try {
-      const response = await fetch(path, {...options, signal, cache: 'no-store'});
+      const response = await fetch(path, {...fetchOptions, signal, cache: 'no-store'});
       const data = await response.json().catch(() => null);
       if (!response.ok) {
         const detail = data && (data.error || data.message);
@@ -282,7 +284,7 @@
       serviceStatus(true);
       return data;
     } finally {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
     }
   }
   function stopPolling() {
@@ -292,7 +294,7 @@
     pollController = null;
   }
   function setFormState() {
-    const running = currentRun && currentRun.status === 'running';
+    const running = runActive();
     const busy = Boolean(running || submitting || proxySaving || deviceClearing || deviceBuilding);
     const verifying = verificationMode();
     document.querySelectorAll('.proxy-only').forEach((element) => { element.hidden = verifying; });
@@ -318,11 +320,11 @@
     $('device-pool-target').disabled = busy || !verifying;
     $('build-devices').disabled = busy || !verifying;
     $('build-devices').textContent = deviceBuilding ? '正在初始化…' : '初始化设备池';
-    $('accounts-input').required = verifying;
+    $('accounts-input').required = verifying && !selectedAccountFile;
     $('toggle-secret').disabled = busy;
     $('start-button').disabled = busy;
     const amount = verifying ? accountLines().length : $('total').value;
-    $('start-label').textContent = submitting ? '正在创建任务…' : running ? '任务执行中' : verifying ? `开始验证 ${format(amount)} 条账号` : `开始 ${format(amount)} 路测试`;
+    $('start-label').textContent = submitting ? (selectedAccountFile ? '正在流式导入…' : '正在创建任务…') : running ? '任务执行中' : verifying && selectedAccountFile ? '开始流式导入并验证' : verifying ? `开始验证 ${format(amount)} 条账号` : `开始 ${format(amount)} 路测试`;
     $('mode-help').textContent = verifying ? (verifierAvailable ? '纯 Go：先复用或注册持久化设备，再执行 GSA SRP 验证；原代理测试路径不变。' : '纯 Go 验证运行时不可用。') : '代理测试模式保持现有 Go 核心逻辑不变。';
     $('mode-chip').textContent = verifying ? '校验模型' : '代理测试';
     $('proxy-help').textContent = `${serverConfigured ? '已有代理配置，输入框可留空。' : ''}${verifying ? '此模式需要 HTTP(S) 代理领取接口；设备注册与公共头默认直连。' : '支持代理 API 或 SOCKS5 地址。'} 点击“保存到本机”后刷新或重启服务仍可使用；配置保存在本机权限受限文件，不写浏览器存储。`;
@@ -355,7 +357,7 @@
     const wasRunningVerification = runningVerification();
     if (!currentRun || currentRun.id !== snapshot.id) { otherExpanded = false; otherBreakdownSignature = ''; expandedTaskDetails.clear(); $('other-detail-filter').value = 'all'; }
     currentRun = snapshot;
-    if (snapshot.status !== 'running') canceling = false;
+    if (!runActive(snapshot)) canceling = false;
     renderOverview();
     renderResources();
     renderTasks();
@@ -382,7 +384,7 @@
     $('success-description').textContent = verifying ? '有效、密码错误、锁定等终态' : mode === 'status_only' ? 'HTTP 2xx，仅状态' : mode === 'sample_body' ? 'HTTP 2xx + 响应采样' : '按历史完成条件';
     $('completion-note').textContent = verifying ? `本轮设备：健康可用 ${format(availableDevices)} · 空闲 ${format(idleDevices)} · 已注册 ${format(registeredDevices)} · 使用中 ${format(inUseDevices)} · 注册中 ${format(run.device_registering)} · 已退役 ${format(run.device_retired)} · 注册错误 ${format(run.register_errors)}` : mode === 'status_only' ? '本轮：收到 HTTP 状态即完成，不读取最终正文，不保证正文完整。' : mode === 'sample_body' ? '本轮：读取最多64KiB响应；正文读取错误仍计失败，采样不保证整份正文完整。' : '历史记录未标明完成条件，保留原始结果，不重新判定成功或失败。';
     const verdicts = run.verification_statuses || {};
-    if (verifying && run.status !== 'running') $('completion-note').textContent = '本轮任务已结束；当前设备库存见任务设置，不再混用结束快照。';
+    if (verifying && !runActive(run)) $('completion-note').textContent = '本轮任务已结束；当前设备库存见任务设置，不再混用结束快照。';
     const verdict = (...keys) => keys.reduce((sum, key) => sum + count(verdicts[key]), 0);
     $('verdict-valid').textContent = format(verdict('valid'));
     $('verdict-wrong').textContent = format(verdict('wrong_password'));
@@ -414,7 +416,7 @@
     $('average-result-speed').textContent = telemetry.state !== 'stopped' ? '—' : telemetry.averagePerHour === null ? '不可用' : format(Math.round(telemetry.averagePerHour));
     $('average-result-speed').title = telemetry.state === 'stopped' && telemetry.averagePerHour === null ? '缺少有效的开始/结束时间，不使用当前时间外推。' : '仅用成功加失败的非取消终态数除以本轮开始至结束时间；不是实际请求速率。';
     $('queued-count').textContent = `峰值 ${format(peakRequesting)} · 已取消 ${format(canceled)}`;
-    const phaseLabels = {prefetching: '正在分批获取代理', running: '正在经代理访问目标', registering_devices: '正在复用或注册设备', verifying_accounts: '正在验证账号', finished: '本次任务结束'};
+    const phaseLabels = {importing_accounts: '正在将账号流式写入数据库', prefetching: '正在分批获取代理', running: '正在经代理访问目标', fetching_proxies: '正在分批获取代理', registering_devices: '正在复用或注册设备', verifying_accounts: '正在验证账号', finished: '本次任务结束'};
     $('phase-label').textContent = phaseLabels[run.phase] || RUN_LABELS[run.status] || '正在执行';
     $('proxy-count').textContent = verifying ? `IP池 空闲 ${format(run.proxy_idle)} · 使用中 ${format(run.proxy_in_use)} · 租约 ${format(run.proxy_leases)} · 补充中 ${format(run.proxy_fetching)} · 获取 ${format(run.proxy_fetches)} 次` : `代理池 ${format(run.proxy_count)} 个 · 获取 ${format(run.proxy_fetches)} 次`;
     $('proxy-count').title = verifying ? '设备身份持久化保存在服务端配置目录，不随任务临时文件删除。' : `已获取 ${format(run.proxy_count)} 个代理；唯一端点 ${format(run.unique_proxy_endpoints)} 个（不等于独立出口 IP）`;
@@ -425,13 +427,13 @@
     $('progress-failure').style.width = `${total ? failed / total * 100 : 0}%`;
     $('progress-canceled').style.width = `${total ? canceled / total * 100 : 0}%`;
     $('run-badge').textContent = RUN_LABELS[run.status] || run.status;
-    $('run-badge').className = `run-badge ${run.status === 'running' ? 'running' : run.status === 'completed' ? 'completed' : 'canceled'}`;
+    $('run-badge').className = `run-badge ${runActive(run) ? 'running' : run.status === 'completed' ? 'completed' : 'canceled'}`;
     const start = new Date(run.started_at);
     const end = run.finished_at ? new Date(run.finished_at) : new Date();
     const elapsed = Number.isFinite(start.getTime()) && Number.isFinite(end.getTime()) ? Math.max(0, (end - start) / 1000) : 0;
     $('run-summary').textContent = verifying ? `${run.status === 'running' ? '执行中' : RUN_LABELS[run.status] || '已更新'} · 已用时 ${elapsed.toFixed(1)} 秒 · 验证并发 ${format(run.concurrency)} · 排队 ${format(queued)} · 结论分布 ${Object.entries(run.verification_statuses || {}).map(([key, value]) => `${VERIFICATION_LABELS[key] || key} ${format(value)}`).join(' / ') || '等待结果'}` : `${run.status === 'running' ? '执行中' : RUN_LABELS[run.status] || '已更新'} · 已用时 ${elapsed.toFixed(1)} 秒 · 并发上限 ${format(run.concurrency)} · 排队 ${format(queued)} · 代理准备 ${format(run.prefetch_ms)} ms · 执行 ${format(run.execution_ms)} ms · 首波启动跨度 ${Number(run.start_spread_ms || 0).toFixed(2)} ms`;
     $('run-id').textContent = `运行 ${run.id}${Number.isFinite(start.getTime()) ? ` · ${start.toLocaleString('zh-CN', {hour12: false})}` : ''}`;
-    $('result-count').textContent = `${format(run.tasks.length)} 条`;
+    $('result-count').textContent = `${format(run.task_paged ? run.task_count : run.tasks.length)} 条`;
   }
   function renderResources() {
     const resources = currentRun && currentRun.resources;
@@ -454,6 +456,7 @@
   }
   function filteredTasks() {
     if (!currentRun) return [];
+    if (currentRun.task_paged) return currentRun.tasks;
     const filter = $('status-filter').value;
     if (filter === 'all') return currentRun.tasks;
     if (filter === 'verdict:other') {
@@ -487,10 +490,11 @@
     $('col-resource').textContent = verifying ? '设备 / 次数' : '代理端点';
     $('results-title').textContent = verifying ? '最近结果' : '请求明细';
     const tasks = filteredTasks();
-    const pages = Math.ceil(tasks.length / PAGE_SIZE);
+    const resultTotal = currentRun && currentRun.task_paged ? count(currentRun.task_count) : tasks.length;
+    const pages = Math.ceil(resultTotal / PAGE_SIZE);
     page = Math.min(Math.max(1, page), Math.max(1, pages));
-    const offset = (page - 1) * PAGE_SIZE;
-    const visible = tasks.slice(offset, offset + PAGE_SIZE);
+    const offset = currentRun && currentRun.task_paged ? count(currentRun.task_offset) : (page - 1) * PAGE_SIZE;
+    const visible = currentRun && currentRun.task_paged ? tasks : tasks.slice(offset, offset + PAGE_SIZE);
     const fragment = document.createDocumentFragment();
     visible.forEach((task) => {
       const row = document.createElement('tr');
@@ -542,14 +546,20 @@
     const emptyDescription = $('empty-state').querySelector('p');
     emptyTitle.textContent = currentRun ? '没有符合筛选条件的记录' : '等待第一次运行';
     emptyDescription.textContent = currentRun ? '切换状态筛选，查看其他记录。' : '选择运行模式并提交任务，真实结果会出现在这里。';
-    $('page-description').textContent = tasks.length ? `第 ${format(offset + 1)}–${format(offset + visible.length)} 条，共 ${format(tasks.length)} 条` : '每页 50 条';
+    $('page-description').textContent = resultTotal ? `第 ${format(offset + 1)}–${format(offset + visible.length)} 条，共 ${format(resultTotal)} 条` : '每页 50 条';
     $('page-number').textContent = `${pages ? page : 0} / ${pages}`;
     $('previous-page').disabled = page <= 1;
     $('next-page').disabled = page >= pages;
   }
   function schedulePoll(generation) {
-    if (generation !== requestGeneration || !currentRun || currentRun.status !== 'running') return;
+    if (generation !== requestGeneration || !runActive()) return;
     pollTimer = setTimeout(() => poll(generation), document.hidden ? POLL_INTERVAL * 2 : POLL_INTERVAL);
+  }
+  function refreshTaskPage() {
+    if (!currentRun || !currentRun.task_paged) { renderTasks(); return; }
+    stopPolling();
+    const generation = ++requestGeneration;
+    void poll(generation);
   }
   async function poll(generation) {
     if (generation !== requestGeneration || !currentRun) return;
@@ -558,7 +568,10 @@
     pollController = controller;
     const id = currentRun.id;
     try {
-      const snapshot = await request(`/api/runs/${encodeURIComponent(id)}`, {signal: controller.signal});
+      const filter = $('status-filter').value;
+      const verdict = filter === 'verdict:other' ? ($('other-detail-filter').value || 'all') : '';
+      const query = new URLSearchParams({offset: String((page - 1) * PAGE_SIZE), limit: String(PAGE_SIZE), filter, verdict});
+      const snapshot = await request(`/api/runs/${encodeURIComponent(id)}?${query}`, {signal: controller.signal});
       if (generation !== requestGeneration || controller.signal.aborted) return;
       setSnapshot(snapshot);
       showError('');
@@ -574,22 +587,22 @@
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (proxySaving || submitting || deviceBuilding || (currentRun && currentRun.status === 'running')) return;
+    if (proxySaving || submitting || deviceBuilding || runActive()) return;
     if (!form.reportValidity()) return;
     const proxySource = $('proxy-url').value.trim();
     if (!proxySource && !serverConfigured) { showError('请填写代理 API URL 或 SOCKS5 地址。'); $('proxy-url').focus(); return; }
     const verifying = verificationMode();
     const accounts = accountLines();
     if (verifying && !verifierAvailable) { showError('纯 Go 验证运行时不可用。'); return; }
-    if (verifying && accounts.length === 0) { showError('请按每行“账号----密码”填写至少一条账号。'); $('accounts-input').focus(); return; }
-    if (verifying && accounts.some((line) => !line.includes('----'))) { showError('账号列表中存在未使用“账号----密码”分隔的行。'); $('accounts-input').focus(); return; }
-    const total = verifying ? accounts.length : Number($('total').value);
+    if (verifying && !selectedAccountFile && accounts.length === 0) { showError('请按每行“账号----密码”填写至少一条账号。'); $('accounts-input').focus(); return; }
+    if (verifying && !selectedAccountFile && accounts.some((line) => !line.includes('----'))) { showError('账号列表中存在未使用“账号----密码”分隔的行。'); $('accounts-input').focus(); return; }
+    const total = verifying && !selectedAccountFile ? accounts.length : Number($('total').value);
     const requestedConcurrency = Number($('concurrency').value);
-    const concurrency = verifying ? Math.min(requestedConcurrency, total) : requestedConcurrency;
+    const concurrency = verifying && !selectedAccountFile ? Math.min(requestedConcurrency, total) : requestedConcurrency;
     if (!verifying && concurrency > total) { showError('并发数不能大于总请求数。'); $('concurrency').focus(); return; }
     const requestedRegisterWorkers = Number($('register-workers').value);
     const payload = verifying ? {
-      mode: 'account_verification', proxy_api_url: proxySource, accounts, concurrency,
+      mode: 'account_verification', proxy_api_url: proxySource, ...(selectedAccountFile ? {} : {accounts}), concurrency,
       timeout_seconds: Number($('timeout').value), max_attempts: Number($('attempts').value),
       device_max_uses: Number($('device-max-uses').value), header_max_uses: Number($('header-max-uses').value), register_workers: requestedRegisterWorkers > 0 ? Math.min(requestedRegisterWorkers, concurrency) : requestedRegisterWorkers,
       verify_web: $('verify-web').checked, anisette_proxy: $('anisette-proxy').checked,
@@ -603,7 +616,15 @@
     stopPolling();
     const generation = ++requestGeneration;
     try {
-      const snapshot = await request('/api/runs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      let snapshot;
+      if (verifying && selectedAccountFile) {
+        snapshot = await request('/api/verification-jobs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        if (generation !== requestGeneration) return;
+        setSnapshot(snapshot);
+        snapshot = await request(snapshot.upload_url, {method: 'PUT', headers: {'Content-Type': 'text/plain; charset=utf-8'}, body: selectedAccountFile, timeoutMs: 0});
+      } else {
+        snapshot = await request('/api/runs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      }
       if (generation !== requestGeneration) return;
       page = 1;
       $('status-filter').value = 'all';
@@ -625,7 +646,7 @@
     $('toggle-secret').setAttribute('aria-pressed', String(reveal));
   });
   async function updateSavedProxy(remove) {
-    if (proxySaving || submitting || (currentRun && currentRun.status === 'running')) return;
+    if (proxySaving || submitting || runActive()) return;
     const value = $('proxy-url').value.trim();
     if (!remove && !value) { $('proxy-save-status').textContent = '请先填写代理来源，再点击保存。'; return; }
     proxySaving = true; setFormState();
@@ -646,7 +667,7 @@
     } finally { proxySaving = false; setFormState(); }
   }
   async function clearDevices() {
-    if (!verificationMode() || deviceClearing || deviceBuilding || submitting || proxySaving || (currentRun && currentRun.status === 'running')) return;
+    if (!verificationMode() || deviceClearing || deviceBuilding || submitting || proxySaving || runActive()) return;
     if (!window.confirm('确定清空全部持久化设备？下次账号验证将重新注册设备。')) return;
     deviceClearing = true;
     deviceInventoryRevision++;
@@ -668,7 +689,7 @@
     }
   }
   async function buildDevices() {
-    if (!verificationMode() || deviceBuilding || deviceClearing || submitting || proxySaving || (currentRun && currentRun.status === 'running')) return;
+    if (!verificationMode() || deviceBuilding || deviceClearing || submitting || proxySaving || runActive()) return;
     const target = Number($('device-pool-target').value);
     const requestedWorkers = Number($('register-workers').value);
     if (!Number.isInteger(target) || target < 1 || target > 10000000) { showError('设备池数量必须是 1..10000000 的整数。'); $('device-pool-target').focus(); return; }
@@ -702,7 +723,7 @@
   $('other-detail-filter').addEventListener('change', filterOtherResults);
   $('download-debug').addEventListener('click', downloadDebugDiagnostics);
   async function cancelCurrentRun() {
-    if (!currentRun || currentRun.status !== 'running' || canceling) return;
+    if (!runActive() || canceling) return;
     canceling = true;
     setFormState();
     stopPolling();
@@ -724,8 +745,8 @@
   $('quick-cancel').addEventListener('click', cancelCurrentRun);
   $('total').addEventListener('input', setFormState);
   $('accounts-input').addEventListener('input', () => {
-    if (!updatingAccountPreview && importedAccounts !== null) {
-      importedAccounts = null;
+    if (!updatingAccountPreview && selectedAccountFile !== null) {
+      selectedAccountFile = null;
       $('accounts-file').value = '';
       $('accounts-file-note').textContent = '已切换为手动编辑；将提交文本框中的账号。';
     }
@@ -735,13 +756,14 @@
     const file = $('accounts-file').files && $('accounts-file').files[0];
     if (!file) return;
     try {
-      const accounts = normalizeAccountLines(await file.text());
-      importedAccounts = accounts;
+      const previewText = await file.slice(0, 128 * 1024).text();
+      const accounts = normalizeAccountLines(previewText).slice(0, 10);
+      selectedAccountFile = file;
       updatingAccountPreview = true;
       $('accounts-input').value = accounts.slice(0, 10).join('\n');
       updatingAccountPreview = false;
-      const previewCount = Math.min(10, accounts.length);
-      $('accounts-file-note').textContent = `${file.name} · ${format(accounts.length)} 条有效非空行 · 仅预览前 ${format(previewCount)} 条，提交使用全部`;
+      const previewCount = accounts.length;
+      $('accounts-file-note').textContent = `${file.name} · ${(file.size / 1024 / 1024).toFixed(2)} MB · 仅预览前 ${format(previewCount)} 条，提交时流式上传到 SQLite，不整文读入浏览器内存`;
       showError('');
       setFormState();
     } catch (error) {
@@ -761,10 +783,10 @@
         otherExpanded = true; renderOtherDetails();
       }
     }
-    page = 1; renderTasks();
+    page = 1; refreshTaskPage();
   });
-  $('previous-page').addEventListener('click', () => { page--; renderTasks(); });
-  $('next-page').addEventListener('click', () => { page++; renderTasks(); });
+  $('previous-page').addEventListener('click', () => { page--; refreshTaskPage(); });
+  $('next-page').addEventListener('click', () => { page++; refreshTaskPage(); });
   $('refresh-button').addEventListener('click', () => {
     if (!currentRun) return;
     stopPolling();
@@ -772,7 +794,7 @@
     void poll(generation);
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden || !currentRun || currentRun.status !== 'running') return;
+    if (document.hidden || !runActive()) return;
     stopPolling();
     const generation = ++requestGeneration;
     void poll(generation);

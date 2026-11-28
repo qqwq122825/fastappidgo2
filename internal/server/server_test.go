@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -404,12 +403,13 @@ func TestAccountVerificationUsesPureGoWithoutExposingPasswords(t *testing.T) {
 	if strings.Contains(string(encoded), "PRIVATE-PASSWORD") {
 		t.Fatal("password leaked into snapshot")
 	}
-	persisted, err := os.ReadFile(final.ResultFile)
-	if err != nil {
+	var persistedEmail string
+	var passwordBytes int
+	if err := s.verificationQueue.db.QueryRow(`SELECT email,length(password) FROM verification_tasks WHERE job_id=? AND seq=1`, final.ID).Scan(&persistedEmail, &passwordBytes); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(persisted), "PRIVATE-PASSWORD") || !strings.Contains(string(persisted), "alpha@example.test") {
-		t.Fatalf("invalid persisted result: %s", persisted)
+	if persistedEmail != "alpha@example.test" || passwordBytes != 0 {
+		t.Fatalf("invalid persisted result: email=%q password_bytes=%d", persistedEmail, passwordBytes)
 	}
 	t.Logf("behavior completed=%d valid=%d device_available=%d device_idle=%d device_registered=%d device_in_use=%d device_registering=%d result_file=%s", final.Completed, final.VerificationStatus["valid"], final.DeviceAvailable, final.DeviceIdle, final.DeviceRegistered, final.DeviceInUse, final.DeviceRegistering, final.ResultFile)
 }

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +29,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/devices", s.clearDevices)
 	mux.HandleFunc("POST /api/devices/build", s.startDeviceBuild)
 	mux.HandleFunc("POST /api/runs", s.create)
+	mux.HandleFunc("POST /api/verification-jobs", s.createVerificationImport)
+	mux.HandleFunc("PUT /api/verification-jobs/{id}/accounts", s.uploadVerificationAccounts)
 	mux.HandleFunc("GET /api/runs/{id}", s.get)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancel)
 	sub, _ := fs.Sub(assets, "web")
@@ -170,47 +173,17 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		req.ProxyAPIURL = s.proxySource()
 	}
 	if req.Mode == AccountVerificationMode {
-		accounts, labels, err := validateAccounts(req.Accounts)
+		accounts, _, err := validateAccounts(req.Accounts)
 		if err != nil {
 			respond(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
 		req.Accounts = accounts
-		req.Total = len(accounts)
-		if req.Concurrency == 0 {
-			req.Concurrency = min(100, req.Total)
-		}
-		if req.TimeoutSeconds == 0 {
-			req.TimeoutSeconds = 10
-		}
-		if req.MaxAttempts == 0 {
-			req.MaxAttempts = 3
-		}
-		if req.HeaderMaxUses == 0 {
-			req.HeaderMaxUses = 100
-		}
-		if req.ProxyTTLSeconds == 0 {
-			req.ProxyTTLSeconds = 60
-		}
-		if req.Concurrency < 1 || req.Concurrency > MaxConcurrency || req.TimeoutSeconds < 1 || req.TimeoutSeconds > 120 || req.MaxAttempts < 1 || req.MaxAttempts > 5 || req.DeviceMaxUses < 0 || req.DeviceMaxUses > 100000 || req.HeaderMaxUses < 1 || req.HeaderMaxUses > 100000 || req.ProxyTTLSeconds < 1 || req.ProxyTTLSeconds > 3600 || req.RegisterWorkers < 0 || req.RegisterWorkers > req.Concurrency {
-			respond(w, 400, map[string]string{"error": "accounts 至少 1 条且不设条数上限；concurrency 1..4000，实际并发自动取设置值与账号数的较小值；timeout_seconds 1..120；max_attempts 1..5；device_max_uses 0..100000；header_max_uses 1..100000；proxy_ttl_seconds 1..3600；register_workers 0..concurrency"})
+		if err := s.prepareVerificationRequest(&req, len(accounts)); err != nil {
+			respond(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		req.Concurrency = min(req.Concurrency, req.Total)
-		if req.RegisterWorkers > req.Concurrency {
-			req.RegisterWorkers = req.Concurrency
-		}
-		if !validURL(req.ProxyAPIURL, "http", "https") {
-			respond(w, 400, map[string]string{"error": "账号验证模式需要有效的 HTTP(S) 代理领取接口"})
-			return
-		}
-		if err := hostlimits.Check(req.Concurrency); err != nil {
-			respond(w, 503, map[string]string{"error": err.Error()})
-			return
-		}
-		req.deviceRoot = s.cfg.DeviceRoot
-		req.verificationMock = s.cfg.VerificationMock
-		s.createRun(w, req, labels)
+		s.createRun(w, req)
 		return
 	}
 	if req.Total == 0 {
@@ -270,10 +243,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		respond(w, 503, map[string]string{"error": err.Error()})
 		return
 	}
-	s.createRun(w, req, nil)
+	s.createRun(w, req)
 }
 
-func (s *Server) createRun(w http.ResponseWriter, req Request, accountLabels []string) {
+func (s *Server) createRun(w http.ResponseWriter, req Request) {
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
@@ -310,15 +283,46 @@ func (s *Server) createRun(w http.ResponseWriter, req Request, accountLabels []s
 	if req.Mode == AccountVerificationMode {
 		phase = "registering_devices"
 	}
-	run := &Run{state: Snapshot{Mode: req.Mode, VerificationStatus: make(map[string]int), NetworkDiagnostics: req.NetworkDiagnostics, ResponseMode: req.ResponseMode, ID: hex.EncodeToString(b), Status: "running", Phase: phase, Total: req.Total, Concurrency: req.Concurrency, StartedAt: time.Now(), Tasks: make([]Task, req.Total)}, cancel: cancel, done: make(chan struct{}), verificationQueue: make(map[string][]int)}
-	for i := range run.state.Tasks {
-		task := Task{ID: i + 1, Status: "queued", UpdatedAt: time.Now()}
-		if i < len(accountLabels) {
-			task.Account = accountLabels[i]
-			key := accountKey(req.Accounts[i])
-			run.verificationQueue[key] = append(run.verificationQueue[key], i)
+	runID := hex.EncodeToString(b)
+	run := &Run{state: Snapshot{Mode: req.Mode, VerificationStatus: make(map[string]int), NetworkDiagnostics: req.NetworkDiagnostics, ResponseMode: req.ResponseMode, ID: runID, Status: "running", Phase: phase, Total: req.Total, Concurrency: req.Concurrency, StartedAt: time.Now()}, cancel: cancel, done: make(chan struct{}), verificationQueue: make(map[string][]int), request: req, ctx: ctx, started: true}
+	if req.Mode == AccountVerificationMode {
+		if s.verificationQueueErr != nil || s.verificationQueue == nil {
+			s.mu.Unlock()
+			cancel()
+			respond(w, 500, map[string]string{"error": "无法打开账号任务数据库"})
+			return
 		}
-		run.state.Tasks[i] = task
+		if err := s.verificationQueue.createJob(runID, req, "importing"); err != nil {
+			s.mu.Unlock()
+			cancel()
+			respond(w, 500, map[string]string{"error": "无法创建数据库任务"})
+			return
+		}
+		total, err := s.verificationQueue.importAccounts(ctx, runID, req.Accounts)
+		if err != nil {
+			s.verificationQueue.deleteJob(runID)
+			s.mu.Unlock()
+			cancel()
+			respond(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		req.Accounts = nil
+		req.Total = total
+		run.request = req
+		run.queue = s.verificationQueue
+		run.state.ResultFile = s.verificationQueue.path
+		if err := s.verificationQueue.activateJob(runID, req, total); err != nil {
+			s.verificationQueue.deleteJob(runID)
+			s.mu.Unlock()
+			cancel()
+			respond(w, 500, map[string]string{"error": "无法激活数据库任务"})
+			return
+		}
+	} else {
+		run.state.Tasks = make([]Task, req.Total)
+		for i := range run.state.Tasks {
+			run.state.Tasks[i] = Task{ID: i + 1, Status: "queued", UpdatedAt: time.Now()}
+		}
 	}
 	s.runs[run.state.ID] = run
 	s.order = append(s.order, run.state.ID)
@@ -328,7 +332,7 @@ func (s *Server) createRun(w http.ResponseWriter, req Request, accountLabels []s
 	}
 	s.mu.Unlock()
 	initial := run.snapshot()
-	go run.execute(ctx, req)
+	go run.execute(ctx, run.request)
 	respond(w, 202, initial)
 }
 
@@ -339,7 +343,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 		respond(w, 404, map[string]string{"error": "测试不存在或已过期"})
 		return
 	}
-	respond(w, 200, run.snapshot())
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	respond(w, 200, run.snapshotPage(offset, limit, r.URL.Query().Get("filter"), r.URL.Query().Get("verdict")))
 }
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	run := s.lookup(r.PathValue("id"))
@@ -347,6 +353,22 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 		respond(w, 404, map[string]string{"error": "测试不存在或已过期"})
 		return
 	}
-	run.cancel()
+	run.mu.Lock()
+	importing := run.state.Status == "importing" && !run.started
+	if importing {
+		run.cancel()
+		run.state.Status = "canceled"
+		run.state.Phase = "finished"
+		now := time.Now()
+		run.state.FinishedAt = &now
+	}
+	run.mu.Unlock()
+	if importing {
+		run.queue.clearTasks(run.state.ID)
+		_ = run.queue.finishJob(run.state.ID, "canceled", context.Canceled)
+		run.closeDone()
+	} else {
+		run.cancel()
+	}
 	respond(w, 202, map[string]string{"status": "canceling"})
 }

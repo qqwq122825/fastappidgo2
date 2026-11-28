@@ -29,7 +29,7 @@ type verifierRow struct {
 }
 
 func (r *Run) executeVerification(ctx context.Context, req Request) {
-	defer close(r.done)
+	defer r.closeDone()
 	defer r.cancel()
 	sampler := resources.New()
 	r.mu.Lock()
@@ -83,14 +83,15 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 	defer pool.Close()
 	r.mu.Lock()
 	runID := r.state.ID
+	queue := r.queue
 	r.mu.Unlock()
-	resultWriter, err := newVerificationResultWriter(req.deviceRoot, runID, min(4096, max(1, req.Concurrency)))
-	if err != nil {
-		r.finishVerification(ctx, fmt.Errorf("create result writer: %w", err))
+	if queue == nil {
+		r.finishVerification(ctx, fmt.Errorf("verification queue unavailable"))
 		return
 	}
+	resultWriter := newVerificationQueueWriter(queue, runID, min(8192, max(1, req.Concurrency*2)))
 	r.mu.Lock()
-	r.state.ResultFile = resultWriter.path
+	r.state.ResultFile = queue.path
 	r.mu.Unlock()
 	r.mu.Lock()
 	ps := proxies.Snapshot()
@@ -107,7 +108,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 		registerWorkers = workers
 	}
 	registerGate := make(chan struct{}, registerWorkers)
-	jobs := make(chan int)
+	jobs := make(chan queuedVerificationAccount)
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
@@ -123,13 +124,12 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					proxyLease.Close()
 				}
 			}()
-			for index := range jobs {
+			for account := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
-				email, password, _ := strings.Cut(req.Accounts[index], "----")
-				email = strings.TrimSpace(email)
-				password = strings.TrimSpace(password)
+				email := strings.TrimSpace(account.Email)
+				password := strings.TrimSpace(account.Password)
 				var final verifier.Result
 				var used *proxyfetch.Endpoint
 				accountStarted := time.Now()
@@ -260,26 +260,50 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					row.DeviceLimit = lease.Limit()
 					row.DeviceID = fmt.Sprintf("device-%02d", lease.Slot())
 				}
-				r.applyVerificationIndex(index, row)
-				resultWriter.Write(row)
+				resultWriter.Write(queuedVerificationResult{Seq: account.Seq, Row: row})
 				r.updateVerifierLive(pool, proxies)
 			}
 		}(worker)
 	}
+	dispatchDone := make(chan error, 1)
 	go func() {
 		defer close(jobs)
-		for i := range req.Accounts {
-			select {
-			case jobs <- i:
-			case <-ctx.Done():
+		// Keep account material in memory proportional to the configured
+		// concurrency rather than the total database size.
+		batchSize := max(1, min(10000, workers))
+		for {
+			batch, err := queue.claimBatch(ctx, runID, batchSize)
+			if err != nil {
+				if ctx.Err() != nil {
+					dispatchDone <- nil
+				} else {
+					dispatchDone <- err
+				}
 				return
+			}
+			if len(batch) == 0 {
+				dispatchDone <- nil
+				return
+			}
+			for _, account := range batch {
+				select {
+				case jobs <- account:
+				case <-ctx.Done():
+					dispatchDone <- nil
+					return
+				}
 			}
 		}
 	}()
 	wg.Wait()
+	dispatchErr := <-dispatchDone
 	r.updateVerifierLive(pool, proxies)
 	if err := resultWriter.Close(); err != nil {
 		r.finishVerification(ctx, fmt.Errorf("persist results: %w", err))
+		return
+	}
+	if dispatchErr != nil {
+		r.finishVerification(ctx, fmt.Errorf("claim queued accounts: %w", dispatchErr))
 		return
 	}
 	r.finishVerification(ctx, nil)
@@ -311,6 +335,9 @@ func (r *Run) updateVerifierLive(pool *verifier.Pool, proxies *verificationProxy
 	}
 }
 func (r *Run) applyVerificationIndex(index int, row verifierRow) {
+	if r.queue != nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if index < 0 || index >= len(r.state.Tasks) {
@@ -362,6 +389,10 @@ func (r *Run) applyVerificationIndex(index int, row verifierRow) {
 	r.state.Phase = "verifying_accounts"
 }
 func (r *Run) finishVerification(ctx context.Context, runErr error) {
+	if r.queue != nil {
+		r.finishQueuedVerification(ctx, runErr)
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	canceled := ctx.Err() != nil
@@ -396,6 +427,41 @@ func (r *Run) finishVerification(ctx context.Context, runErr error) {
 	if canceled {
 		r.state.Status = "canceled"
 	}
+	r.state.Phase = "finished"
+	now := time.Now()
+	r.state.FinishedAt = &now
+	if !r.executionStarted.IsZero() {
+		r.state.ExecutionMS = now.Sub(r.executionStarted).Milliseconds()
+	}
+}
+
+func (r *Run) finishQueuedVerification(ctx context.Context, runErr error) {
+	r.mu.Lock()
+	canceled := ctx.Err() != nil
+	runID := r.state.ID
+	r.mu.Unlock()
+	terminal := "completed"
+	if canceled {
+		terminal = "canceled"
+	} else if runErr != nil {
+		terminal = "failed"
+	}
+	_ = r.queue.finalizePending(runID, terminal, runErr)
+	_ = r.queue.finishJob(runID, terminal, runErr)
+	summary, _ := r.queue.summary(runID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state.Total = summary.Total
+	r.state.Completed = summary.Completed
+	r.state.Succeeded = summary.Succeeded
+	r.state.Failed = summary.Failed
+	r.state.Canceled = summary.Canceled
+	r.state.VerificationStatus = summary.VerificationStatus
+	r.state.Active = 0
+	r.state.Requesting = 0
+	r.state.DeviceInUse = 0
+	r.state.DeviceRegistering = 0
+	r.state.Status = terminal
 	r.state.Phase = "finished"
 	now := time.Now()
 	r.state.FinishedAt = &now
