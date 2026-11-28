@@ -96,13 +96,13 @@ func (s *Server) startDeviceBuild(w http.ResponseWriter, r *http.Request) {
 		req.ProxyTTLSeconds = 60
 	}
 	if req.RegisterWorkers == 0 {
-		req.RegisterWorkers = min(req.Target, 100)
+		req.RegisterWorkers = min(req.Target, defaultVerificationRegisterWorkers)
 	}
 	if req.ProxyAPIURL == "" {
 		req.ProxyAPIURL = s.proxySource()
 	}
 	if req.Target < 1 || req.Target > 10_000_000 || req.RegisterWorkers < 1 || req.RegisterWorkers > min(req.Target, MaxConcurrency) || req.TimeoutSeconds < 1 || req.TimeoutSeconds > 120 || req.MaxAttempts < 1 || req.MaxAttempts > 5 || req.ProxyTTLSeconds < 1 || req.ProxyTTLSeconds > 3600 {
-		respond(w, 400, map[string]string{"error": "target 1..10000000；register_workers 0 默认使用最多 100 路，否则必须为 1..min(target,4000)；timeout_seconds 1..120；max_attempts 1..5；proxy_ttl_seconds 1..3600"})
+		respond(w, 400, map[string]string{"error": "target 1..10000000；register_workers 0 默认使用最多 16 路，否则必须为 1..min(target,4000)；timeout_seconds 1..120；max_attempts 1..5；proxy_ttl_seconds 1..3600"})
 		return
 	}
 	if req.AnisetteProxy && !validURL(req.ProxyAPIURL, "http", "https") {

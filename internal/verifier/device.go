@@ -323,7 +323,6 @@ func (p *Pool) registerReserved(ctx context.Context, providerProxy *proxyfetch.E
 	}
 	d := &device{slot: slot, inUse: true, registering: true, state: deviceState{Identifier: base64.StdEncoding.EncodeToString(id)}}
 	if err := p.provision(ctx, d, providerProxy); err != nil {
-		_ = p.store.failRegistration(slot)
 		p.registrationFailed(slot)
 		return nil, err
 	}
@@ -337,8 +336,15 @@ func (p *Pool) registerReserved(ctx context.Context, providerProxy *proxyfetch.E
 	return &Lease{pool: p, dev: d}, nil
 }
 
-func (p *Pool) registrationFailed(_ int) {
+func (p *Pool) registrationFailed(slot int) {
 	p.mu.Lock()
+	if slot > 0 && p.store != nil {
+		// Keep failure cleanup serialized with reservation, claim and successful
+		// persistence. Concurrent DELETEs used to contend with new reservation
+		// transactions, leak registering rows and turn a transient upstream
+		// failure into local device-capacity errors during the startup wave.
+		_ = p.store.failRegistration(slot)
+	}
 	p.registering--
 	p.registerErrors++
 	p.signalLocked()

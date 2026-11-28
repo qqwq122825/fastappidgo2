@@ -87,6 +87,8 @@ type Snapshot struct {
 	DeviceIdle              int            `json:"device_idle,omitempty"`
 	DeviceInUse             int            `json:"device_in_use,omitempty"`
 	DeviceRegistering       int            `json:"device_registering,omitempty"`
+	PeakDeviceRegistering   int            `json:"peak_device_registering,omitempty"`
+	DeviceRegisterWorkers   int            `json:"device_register_workers,omitempty"`
 	DeviceRetired           int            `json:"device_retired,omitempty"`
 	RegisterErrors          int            `json:"register_errors,omitempty"`
 	ProxyIdle               int            `json:"proxy_idle,omitempty"`

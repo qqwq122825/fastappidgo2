@@ -28,6 +28,29 @@ type verifierRow struct {
 	AttemptHistory          []VerificationAttempt
 }
 
+const defaultVerificationRegisterWorkers = 16
+
+func effectiveVerificationRegisterWorkers(requested, workers int) int {
+	if workers < 1 {
+		return 1
+	}
+	if requested > 0 {
+		return min(requested, workers)
+	}
+	return min(defaultVerificationRegisterWorkers, workers)
+}
+
+func waitVerificationRegistrationRetry(ctx context.Context, attempt int) bool {
+	timer := time.NewTimer(time.Duration(min(max(attempt, 1), 4)) * 250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (r *Run) executeVerification(ctx context.Context, req Request) {
 	defer r.closeDone()
 	defer r.cancel()
@@ -103,11 +126,11 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 	if workers > req.Total {
 		workers = req.Total
 	}
-	registerWorkers := req.RegisterWorkers
-	if registerWorkers < 1 {
-		registerWorkers = workers
-	}
+	registerWorkers := effectiveVerificationRegisterWorkers(req.RegisterWorkers, workers)
 	registerGate := make(chan struct{}, registerWorkers)
+	r.mu.Lock()
+	r.state.DeviceRegisterWorkers = registerWorkers
+	r.mu.Unlock()
 	jobs := make(chan queuedVerificationAccount)
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
@@ -191,17 +214,23 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 						l, e := pool.Acquire(ctx, providerEP)
 						<-registerGate
 						if e != nil {
-							proxyLease.Close()
-							proxyLease = nil
-							final = verifier.Result{Status: "error", Kind: "anisette", Stage: "register", Detail: "设备注册失败（诊断码：device_registration_failed）", DiagnosticCode: "device_registration_failed", Attempts: attempt}
+							diagnosticCode := verifier.DeviceDiagnosticCode(e)
+							if req.AnisetteProxy {
+								proxyLease.Close()
+								proxyLease = nil
+							}
+							final = verifier.Result{Status: "error", Kind: "anisette", Stage: "register", Detail: "设备注册失败（诊断码：" + diagnosticCode + "）", DiagnosticCode: diagnosticCode, Attempts: attempt}
 							if ctx.Err() != nil {
 								final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "register", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
 							}
-							decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, true)
+							decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, req.AnisetteProxy)
 							history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
 							r.updateVerifierLive(pool, proxies)
 							if decision == "canceled" || decision == "exhausted" {
 								break
+							}
+							if !waitVerificationRegistrationRetry(ctx, attempt) {
+								break attemptLoop
 							}
 							continue
 						}
@@ -318,6 +347,7 @@ func (r *Run) updateVerifierLive(pool *verifier.Pool, proxies *verificationProxy
 	r.state.DeviceIdle = s.Idle
 	r.state.DeviceInUse = s.InUse
 	r.state.DeviceRegistering = s.Registering
+	r.state.PeakDeviceRegistering = max(r.state.PeakDeviceRegistering, s.Registering)
 	r.state.DeviceRetired = s.Retired
 	r.state.RegisterErrors = s.RegisterErrors
 	r.state.ProxyCount = ps.Total

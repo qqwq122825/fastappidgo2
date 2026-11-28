@@ -123,12 +123,12 @@ func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
 		if attempt.AttemptMS < 0 || attempt.CheckMS != 0 {
 			t.Fatalf("timing[%d]=%+v", i, attempt)
 		}
-		if attempt.DiagnosticCode != "device_registration_failed" {
+		if attempt.DiagnosticCode != "device_registration_connection_refused" {
 			t.Fatalf("diagnostic[%d]=%+v", i, attempt)
 		}
 		sum += attempt.AttemptMS
 	}
-	if final.VerificationDiagnostics["device_registration_failed"] != 3 {
+	if final.VerificationDiagnostics["device_registration_connection_refused"] != 3 {
 		t.Fatalf("diagnostic aggregate=%+v", final.VerificationDiagnostics)
 	}
 	if task.TotalElapsedMS < sum {
@@ -185,12 +185,53 @@ func TestVerificationDiagnosticsAggregateAtOneHundredConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	final := awaitRun(t, s, initial.ID)
-	if final.Completed != 100 || final.Failed != 100 || final.VerificationDiagnostics["device_registration_failed"] != 300 {
+	if final.Completed != 100 || final.Failed != 100 || final.VerificationDiagnostics["device_registration_connection_refused"] != 300 || final.VerificationDiagnostics["device_registration_failed"] != 0 {
 		t.Fatalf("completed=%d failed=%d diagnostics=%+v", final.Completed, final.Failed, final.VerificationDiagnostics)
 	}
 	data, _ := json.Marshal(final)
 	assertNoAttemptCanaries(t, "100-concurrency snapshot", data)
-	t.Logf("DIAGNOSTIC_100 completed=%d failed=%d device_registration_failed=%d", final.Completed, final.Failed, final.VerificationDiagnostics["device_registration_failed"])
+	t.Logf("DIAGNOSTIC_100 completed=%d failed=%d device_registration_connection_refused=%d", final.Completed, final.Failed, final.VerificationDiagnostics["device_registration_connection_refused"])
+}
+
+func TestVerificationOneProcessThousandConcurrencyHasNoGenericOtherOrRegistrationStorm(t *testing.T) {
+	if defaultVerificationRegisterWorkers != 16 {
+		t.Fatalf("default registration worker constant=%d", defaultVerificationRegisterWorkers)
+	}
+	if got := effectiveVerificationRegisterWorkers(0, 1000); got != defaultVerificationRegisterWorkers {
+		t.Fatalf("default registration workers=%d", got)
+	}
+	provider := verificationAttemptProvider(t, "127.0.0.1", 1)
+	defer provider.Close()
+	root := t.TempDir()
+	s := New(Config{DeviceRoot: root, ProxySettingsPath: filepath.Join(root, "settings", "proxy.json"), VerificationMock: true})
+	accounts := make([]string, 1000)
+	for i := range accounts {
+		accounts[i] = fmt.Sprintf("accept-%04d@example.test----secret", i)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"mode": "account_verification", "proxy_api_url": provider.URL,
+		"accounts": accounts, "concurrency": 1000, "max_attempts": 3,
+		"timeout_seconds": 5, "device_max_uses": 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, s.Handler(), http.MethodPost, "/api/runs", string(payload))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create=%d body=%s", w.Code, w.Body.String())
+	}
+	var initial Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	final := awaitRun(t, s, initial.ID)
+	if final.Completed != 1000 || final.Succeeded != 1000 || final.Failed != 0 || final.Canceled != 0 || final.VerificationStatus["valid"] != 1000 {
+		t.Fatalf("counts completed=%d succeeded=%d failed=%d canceled=%d statuses=%+v", final.Completed, final.Succeeded, final.Failed, final.Canceled, final.VerificationStatus)
+	}
+	if len(final.VerificationDiagnostics) != 0 || final.RegisterErrors != 0 || final.DeviceRegisterWorkers != 16 || final.PeakDeviceRegistering > 16 {
+		t.Fatalf("diagnostics=%+v register_errors=%d workers=%d peak_registering=%d", final.VerificationDiagnostics, final.RegisterErrors, final.DeviceRegisterWorkers, final.PeakDeviceRegistering)
+	}
+	t.Logf("ACCEPT_1000 completed=%d succeeded=%d other=%d register_workers=%d peak_registering=%d diagnostics=%d", final.Completed, final.Succeeded, final.Failed, final.DeviceRegisterWorkers, final.PeakDeviceRegistering, len(final.VerificationDiagnostics))
 }
 
 func taskResultPath(s Snapshot) string { return s.ResultFile }

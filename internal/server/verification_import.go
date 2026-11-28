@@ -26,7 +26,7 @@ func (s *Server) prepareVerificationRequest(req *Request, total int) error {
 	// imported row count. Otherwise a value above MaxConcurrency could be
 	// hidden by a one-row import and accidentally accepted.
 	if req.Concurrency < 1 || req.Concurrency > MaxConcurrency {
-		return fmt.Errorf("accounts 至少 1 条且不设条数上限；concurrency 1..4000，实际并发自动取设置值与账号数的较小值；timeout_seconds 1..120；max_attempts 1..5；device_max_uses 0..100000；header_max_uses 1..100000；proxy_ttl_seconds 1..3600；register_workers 0..concurrency")
+		return fmt.Errorf("accounts 至少 1 条且不设条数上限；concurrency 1..4000，实际并发自动取设置值与账号数的较小值；timeout_seconds 1..120；max_attempts 1..5；device_max_uses 0..100000；header_max_uses 1..100000；proxy_ttl_seconds 1..3600；register_workers 0 表示自动限制为最多 16 路")
 	}
 	if total > 0 {
 		req.Total = total
@@ -45,7 +45,7 @@ func (s *Server) prepareVerificationRequest(req *Request, total int) error {
 		req.ProxyTTLSeconds = 60
 	}
 	if req.TimeoutSeconds < 1 || req.TimeoutSeconds > 120 || req.MaxAttempts < 1 || req.MaxAttempts > 5 || req.DeviceMaxUses < 0 || req.DeviceMaxUses > 100000 || req.HeaderMaxUses < 1 || req.HeaderMaxUses > 100000 || req.ProxyTTLSeconds < 1 || req.ProxyTTLSeconds > 3600 || req.RegisterWorkers < 0 {
-		return fmt.Errorf("accounts 至少 1 条且不设条数上限；concurrency 1..4000，实际并发自动取设置值与账号数的较小值；timeout_seconds 1..120；max_attempts 1..5；device_max_uses 0..100000；header_max_uses 1..100000；proxy_ttl_seconds 1..3600；register_workers 0..concurrency")
+		return fmt.Errorf("accounts 至少 1 条且不设条数上限；concurrency 1..4000，实际并发自动取设置值与账号数的较小值；timeout_seconds 1..120；max_attempts 1..5；device_max_uses 0..100000；header_max_uses 1..100000；proxy_ttl_seconds 1..3600；register_workers 0 表示自动限制为最多 16 路")
 	}
 	if total == 0 && req.RegisterWorkers > req.Concurrency {
 		return fmt.Errorf("register_workers 不能大于 concurrency")

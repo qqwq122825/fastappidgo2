@@ -238,3 +238,50 @@ func networkDiagnosticCode(err error) string {
 		return "network_other"
 	}
 }
+
+// DeviceDiagnosticCode reduces device provisioning failures to a bounded,
+// credential-free stage/category. It deliberately excludes raw URLs, proxy
+// endpoints, websocket payloads and upstream error strings.
+func DeviceDiagnosticCode(err error) string {
+	if err == nil {
+		return "device_registration_failed"
+	}
+	var deviceErr *Error
+	if errors.As(err, &deviceErr) {
+		stage := deviceDiagnosticStage(deviceErr.Stage)
+		prefix := "device_" + stage
+		if stage == "http" {
+			prefix = "device"
+		}
+		switch {
+		case deviceErr.HTTP == http.StatusTooManyRequests:
+			return prefix + "_http_429"
+		case deviceErr.HTTP >= 500 && deviceErr.HTTP <= 599:
+			return prefix + "_http_5xx"
+		case deviceErr.HTTP >= 400 && deviceErr.HTTP <= 499:
+			return prefix + "_http_4xx"
+		case deviceErr.HTTP != 0:
+			return prefix + "_http_other"
+		case deviceErr.Code != 0:
+			return prefix + "_business"
+		case deviceErr.Err != nil:
+			return prefix + "_" + networkDiagnosticCode(deviceErr.Err)
+		default:
+			return prefix
+		}
+	}
+	code := networkDiagnosticCode(err)
+	if code == "network_other" {
+		return "device_registration_failed"
+	}
+	return "device_registration_" + code
+}
+
+func deviceDiagnosticStage(stage string) string {
+	switch stage {
+	case "http", "client_info_format", "lookup_format", "websocket", "provisioning_receive", "provisioning_message", "provisioning_send", "provisioning_format", "provisioning", "provisioning_incomplete", "invalid_state", "get_headers_format", "proxy", "proxy_context":
+		return stage
+	default:
+		return "registration"
+	}
+}
