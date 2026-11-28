@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,25 @@ func verificationAttemptProvider(t *testing.T, host string, port int) *httptest.
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ip": host, "port": port, "username": attemptProxyUserCanary, "password": attemptProxyPassCanary,
 		})
+	}))
+}
+
+// verificationRotatingFailureProvider returns a fresh set of closed loopback
+// endpoints on every call. Retry tests therefore prove that a rejected proxy
+// is replaced instead of relying on the old behavior that recycled one failed
+// endpoint.
+func verificationRotatingFailureProvider(t *testing.T) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int64
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := calls.Add(1) - 1
+		rows := make([]map[string]any, 1000)
+		for i := range rows {
+			id := int(call)*1000 + i + 1
+			rows[i] = map[string]any{"ip": "127.0.0.1", "port": 10000 + id%50000, "username": attemptProxyUserCanary, "password": attemptProxyPassCanary}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": rows})
 	}))
 }
 
@@ -101,7 +121,7 @@ func assertNoAttemptCanaries(t *testing.T, label string, data []byte) {
 }
 
 func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
-	provider := verificationAttemptProvider(t, "127.0.0.1", 1) // closed local port: no external traffic
+	provider := verificationRotatingFailureProvider(t) // closed loopback ports: no external traffic
 	defer provider.Close()
 	root := t.TempDir()
 	s, initial := createVerificationAttemptRun(t, provider.URL, root, 3)
@@ -113,7 +133,7 @@ func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
 	if task.Attempt != 3 || len(task.VerificationAttempts) != 3 {
 		t.Fatalf("attempts=%d history=%+v", task.Attempt, task.VerificationAttempts)
 	}
-	wantRelations := []string{"first", "same", "same"}
+	wantRelations := []string{"first", "changed", "changed"}
 	wantDecisions := []string{"retry_reacquire_proxy", "retry_reacquire_proxy", "exhausted"}
 	var sum int64
 	for i, attempt := range task.VerificationAttempts {
@@ -160,7 +180,7 @@ func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
 }
 
 func TestVerificationDiagnosticsAggregateAtOneHundredConcurrency(t *testing.T) {
-	provider := verificationAttemptProvider(t, "127.0.0.1", 1)
+	provider := verificationRotatingFailureProvider(t)
 	defer provider.Close()
 	root := t.TempDir()
 	s := New(Config{DeviceRoot: root, ProxySettingsPath: filepath.Join(root, "settings", "proxy.json")})

@@ -137,6 +137,83 @@ func TestVerificationWebStreamsSelectedFilesInsteadOfReadingThemWhole(t *testing
 	}
 }
 
+func TestUploadedAccountFilePersistsAndCanBeReused(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintln(w, "127.0.0.1:1")
+	}))
+	defer provider.Close()
+	root := filepath.Join(t.TempDir(), "devices")
+	s := New(Config{DeviceRoot: root, VerificationMock: true})
+	config, _ := json.Marshal(map[string]any{
+		"mode": AccountVerificationMode, "proxy_api_url": provider.URL,
+		"concurrency": 100, "timeout_seconds": 1, "max_attempts": 1,
+	})
+	created := request(t, s.Handler(), http.MethodPost, "/api/verification-jobs", string(config))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create=%d body=%s", created.Code, created.Body.String())
+	}
+	var initial Snapshot
+	if err := json.Unmarshal(created.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	var upload strings.Builder
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&upload, "saved-%03d@example.test----saved-secret-%03d\n", i, i)
+	}
+	req := httptest.NewRequest(http.MethodPut, initial.UploadURL, strings.NewReader(upload.String()))
+	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	req.Header.Set("X-Account-Filename", "batch-100.txt")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("upload=%d body=%s", w.Code, w.Body.String())
+	}
+	first := awaitRun(t, s, initial.ID)
+	if first.Total != 100 || first.Completed != 100 || first.Succeeded != 100 {
+		t.Fatalf("first=%+v", first)
+	}
+
+	listed := request(t, s.Handler(), http.MethodGet, "/api/account-files", "")
+	var inventory struct {
+		Files []savedAccountFile `json:"files"`
+	}
+	if listed.Code != http.StatusOK || json.Unmarshal(listed.Body.Bytes(), &inventory) != nil || len(inventory.Files) != 1 {
+		t.Fatalf("list=%d body=%s", listed.Code, listed.Body.String())
+	}
+	saved := inventory.Files[0]
+	if saved.Name != "batch-100.txt" || saved.Accounts != 100 || !validSavedAccountFileID(saved.ID) {
+		t.Fatalf("saved=%+v", saved)
+	}
+	path := filepath.Join(root, savedAccountFilesDirectory, saved.ID+".txt")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("saved mode=%v", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "saved-secret-100") {
+		t.Fatalf("saved upload missing original rows: %v", err)
+	}
+
+	reusePayload, _ := json.Marshal(map[string]any{
+		"mode": AccountVerificationMode, "proxy_api_url": provider.URL,
+		"saved_account_file_id": saved.ID, "concurrency": 100,
+		"timeout_seconds": 1, "max_attempts": 1,
+	})
+	reused := request(t, s.Handler(), http.MethodPost, "/api/verification-jobs", string(reusePayload))
+	var secondInitial Snapshot
+	if reused.Code != http.StatusAccepted || json.Unmarshal(reused.Body.Bytes(), &secondInitial) != nil || secondInitial.UploadURL != "" {
+		t.Fatalf("reuse=%d body=%s", reused.Code, reused.Body.String())
+	}
+	second := awaitRun(t, s, secondInitial.ID)
+	if second.Total != 100 || second.Completed != 100 || second.Succeeded != 100 || second.Concurrency != 100 {
+		t.Fatalf("second=%+v", second)
+	}
+	t.Logf("SAVED_REUSE name=%s rows=%d mode=%o first=%d second=%d", saved.Name, saved.Accounts, info.Mode().Perm(), first.Succeeded, second.Succeeded)
+}
+
 func TestShutdownCancelsAnImportWaitingForItsBody(t *testing.T) {
 	s := New(Config{DeviceRoot: filepath.Join(t.TempDir(), "devices"), VerificationMock: true})
 	created := request(t, s.Handler(), http.MethodPost, "/api/verification-jobs", `{"mode":"account_verification","proxy_api_url":"https://proxy.example.test","concurrency":4}`)

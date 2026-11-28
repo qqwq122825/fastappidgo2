@@ -20,8 +20,11 @@ type verificationProxyPool struct {
 
 	mu               sync.Mutex
 	records          []*verificationProxyRecord
+	quarantine       map[string]time.Time
 	fetching         int
 	fetches, expired int
+	duplicates       int
+	rejected         int
 	notify           chan struct{}
 	refill           chan struct{}
 }
@@ -38,7 +41,7 @@ type verificationProxyLease struct {
 	once   sync.Once
 }
 
-type verificationProxySnapshot struct{ Total, Unique, Idle, InUse, Leases, Fetching, Fetches, Expired int }
+type verificationProxySnapshot struct{ Total, Unique, Idle, InUse, Leases, Fetching, Fetches, Expired, Duplicates, Rejected int }
 
 func newVerificationProxyPool(ctx context.Context, api string, initial, idleTarget, maxTotal int, ttl time.Duration, onFetch func(int)) (*verificationProxyPool, error) {
 	if initial < 1 {
@@ -50,7 +53,7 @@ func newVerificationProxyPool(ctx context.Context, api string, initial, idleTarg
 	if maxTotal < idleTarget {
 		maxTotal = idleTarget
 	}
-	p := &verificationProxyPool{ctx: ctx, api: api, ttl: ttl, idleTarget: idleTarget, lowWater: idleTarget / 2, maxTotal: maxTotal, maxLeases: 4, onFetch: onFetch, notify: make(chan struct{}), refill: make(chan struct{}, 1)}
+	p := &verificationProxyPool{ctx: ctx, api: api, ttl: ttl, idleTarget: idleTarget, lowWater: idleTarget / 2, maxTotal: maxTotal, maxLeases: 4, onFetch: onFetch, quarantine: make(map[string]time.Time), notify: make(chan struct{}), refill: make(chan struct{}, 1)}
 	if p.lowWater < 1 {
 		p.lowWater = 1
 	}
@@ -73,6 +76,11 @@ func (p *verificationProxyPool) pruneLocked(now time.Time) {
 		kept = append(kept, r)
 	}
 	p.records = kept
+	for key, until := range p.quarantine {
+		if !now.Before(until) {
+			delete(p.quarantine, key)
+		}
+	}
 }
 
 func (p *verificationProxyPool) idleLocked(now time.Time) int {
@@ -113,18 +121,35 @@ func (p *verificationProxyPool) fetch(amount int) (int, error) {
 	endpoints, err := proxyfetch.FetchBatch(p.ctx, p.api, amount)
 	p.mu.Lock()
 	p.fetching -= amount
+	added := 0
 	if err == nil {
 		p.fetches++
+		p.pruneLocked(time.Now())
+		existing := make(map[string]struct{}, len(p.records)+len(endpoints))
+		for _, record := range p.records {
+			existing[record.ep.SafeAddress()] = struct{}{}
+		}
 		for _, ep := range endpoints {
 			if len(p.records) >= p.maxTotal {
 				break
 			}
+			key := ep.SafeAddress()
+			if until, blocked := p.quarantine[key]; blocked && time.Now().Before(until) {
+				p.duplicates++
+				continue
+			}
+			if _, duplicate := existing[key]; duplicate {
+				p.duplicates++
+				continue
+			}
 			p.records = append(p.records, &verificationProxyRecord{ep: ep, expires: issued.Add(p.ttl)})
+			existing[key] = struct{}{}
+			added++
 		}
 	}
 	p.signalLocked()
 	p.mu.Unlock()
-	return len(endpoints), err
+	return added, err
 }
 
 func (p *verificationProxyPool) refillLoop() {
@@ -151,6 +176,19 @@ func (p *verificationProxyPool) refillLoop() {
 			}
 			got, err := p.fetch(gap)
 			if err != nil {
+				t := time.NewTimer(backoff)
+				select {
+				case <-p.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+				if backoff < 2*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			if got == 0 {
 				t := time.NewTimer(backoff)
 				select {
 				case <-p.ctx.Done():
@@ -248,12 +286,50 @@ func (l *verificationProxyLease) Close() {
 	})
 }
 
+// Reject releases this lease and quarantines every record for the same
+// host:port. A provider may return duplicate rows, so expiring only the leased
+// record would allow the retry to select the identical failed endpoint again.
+func (l *verificationProxyLease) Reject() {
+	if l == nil || l.pool == nil || l.record == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.pool.mu.Lock()
+		now := time.Now()
+		key := l.record.ep.SafeAddress()
+		if l.pool.quarantine == nil {
+			l.pool.quarantine = make(map[string]time.Time)
+		}
+		cooldown := l.pool.ttl / 2
+		if cooldown < 5*time.Second {
+			cooldown = 5 * time.Second
+		}
+		if cooldown > 30*time.Second {
+			cooldown = 30 * time.Second
+		}
+		l.pool.quarantine[key] = now.Add(cooldown)
+		for _, record := range l.pool.records {
+			if record.ep.SafeAddress() == key {
+				record.expires = now
+			}
+		}
+		if l.record.leases > 0 {
+			l.record.leases--
+		}
+		l.pool.rejected++
+		l.pool.pruneLocked(now)
+		l.pool.requestRefillLocked(now)
+		l.pool.signalLocked()
+		l.pool.mu.Unlock()
+	})
+}
+
 func (p *verificationProxyPool) Snapshot() verificationProxySnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	p.pruneLocked(now)
-	s := verificationProxySnapshot{Total: len(p.records), Fetching: p.fetching, Fetches: p.fetches, Expired: p.expired}
+	s := verificationProxySnapshot{Total: len(p.records), Fetching: p.fetching, Fetches: p.fetches, Expired: p.expired, Duplicates: p.duplicates, Rejected: p.rejected}
 	unique := make(map[string]struct{}, len(p.records))
 	for _, r := range p.records {
 		if now.Before(r.expires) {

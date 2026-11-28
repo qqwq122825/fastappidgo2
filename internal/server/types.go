@@ -41,6 +41,7 @@ type Request struct {
 	TargetURL          string   `json:"target_url"`
 	TimeoutSeconds     int      `json:"timeout_seconds"`
 	MaxAttempts        int      `json:"max_attempts"`
+	SavedAccountFileID string   `json:"saved_account_file_id,omitempty"`
 
 	deviceRoot       string
 	verificationMock bool
@@ -96,6 +97,8 @@ type Snapshot struct {
 	ProxyLeases             int            `json:"proxy_leases,omitempty"`
 	ProxyFetching           int            `json:"proxy_fetching,omitempty"`
 	ProxyExpired            int            `json:"proxy_expired,omitempty"`
+	ProxyDuplicates         int            `json:"proxy_duplicates,omitempty"`
+	ProxyRejected           int            `json:"proxy_rejected,omitempty"`
 	ResultFile              string         `json:"result_file,omitempty"`
 	NetworkDiagnostics      bool           `json:"network_diagnostics"`
 	ResponseMode            string         `json:"response_mode"`

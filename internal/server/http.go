@@ -31,6 +31,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs", s.create)
 	mux.HandleFunc("POST /api/verification-jobs", s.createVerificationImport)
 	mux.HandleFunc("PUT /api/verification-jobs/{id}/accounts", s.uploadVerificationAccounts)
+	mux.HandleFunc("GET /api/account-files", s.accountFiles)
 	mux.HandleFunc("GET /api/runs/{id}", s.get)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancel)
 	sub, _ := fs.Sub(assets, "web")

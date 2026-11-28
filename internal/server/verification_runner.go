@@ -216,7 +216,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 						if e != nil {
 							diagnosticCode := verifier.DeviceDiagnosticCode(e)
 							if req.AnisetteProxy {
-								proxyLease.Close()
+								proxyLease.Reject()
 								proxyLease = nil
 							}
 							final = verifier.Result{Status: "error", Kind: "anisette", Stage: "register", Detail: "设备注册失败（诊断码：" + diagnosticCode + "）", DiagnosticCode: diagnosticCode, Attempts: attempt}
@@ -243,13 +243,15 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					}
 					identity, e := lease.Identity(ctx, providerEP)
 					if e != nil {
-						proxyLease.Close()
-						proxyLease = nil
+						if req.AnisetteProxy {
+							proxyLease.Reject()
+							proxyLease = nil
+						}
 						final = verifier.Result{Status: "error", Kind: "anisette", Stage: "headers", Detail: "设备公共头获取失败（诊断码：device_headers_failed）", DiagnosticCode: "device_headers_failed", Attempts: attempt}
 						if ctx.Err() != nil {
 							final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "headers", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
 						}
-						decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, true)
+						decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, req.AnisetteProxy)
 						history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
 						lease.Close()
 						lease = nil
@@ -268,7 +270,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, reacquire)
 					history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
 					if reacquire {
-						proxyLease.Close()
+						proxyLease.Reject()
 						proxyLease = nil
 					}
 					if decision == "conclusive" || decision == "canceled" || decision == "exhausted" {
@@ -357,6 +359,8 @@ func (r *Run) updateVerifierLive(pool *verifier.Pool, proxies *verificationProxy
 	r.state.ProxyLeases = ps.Leases
 	r.state.ProxyFetching = ps.Fetching
 	r.state.ProxyExpired = ps.Expired
+	r.state.ProxyDuplicates = ps.Duplicates
+	r.state.ProxyRejected = ps.Rejected
 	r.state.Active = s.InUse + s.Registering
 	r.state.PeakActive = max(r.state.PeakActive, r.state.Active)
 	r.state.Requesting = s.InUse

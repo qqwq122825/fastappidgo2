@@ -92,6 +92,16 @@ func (s *Server) createVerificationImport(w http.ResponseWriter, r *http.Request
 		respond(w, 500, map[string]string{"error": "无法打开账号任务数据库"})
 		return
 	}
+	var savedReader io.ReadCloser
+	if req.SavedAccountFileID != "" {
+		file, _, err := s.readSavedAccountFile(req.SavedAccountFileID)
+		if err != nil {
+			respond(w, 400, map[string]string{"error": savedAccountFileError(err).Error()})
+			return
+		}
+		savedReader = file
+		defer savedReader.Close()
+	}
 
 	s.mu.Lock()
 	if s.stopping {
@@ -143,7 +153,43 @@ func (s *Server) createVerificationImport(w http.ResponseWriter, r *http.Request
 		s.order = s.order[1:]
 	}
 	s.mu.Unlock()
+	if savedReader != nil {
+		total, err := run.queue.importReader(ctx, id, savedReader)
+		if err != nil {
+			run.queue.clearTasks(id)
+			respond(w, 400, map[string]string{"error": "保存的账号文件无法导入：" + err.Error()})
+			return
+		}
+		if err := s.activateVerificationImport(run, req, total); err != nil {
+			run.queue.clearTasks(id)
+			respond(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		respond(w, http.StatusAccepted, run.snapshot())
+		return
+	}
 	respond(w, http.StatusCreated, run.snapshot())
+}
+
+func (s *Server) activateVerificationImport(run *Run, req Request, total int) error {
+	if err := s.prepareVerificationRequest(&req, total); err != nil {
+		return err
+	}
+	if err := run.queue.activateJob(run.state.ID, req, total); err != nil {
+		return fmt.Errorf("无法激活数据库任务")
+	}
+	run.mu.Lock()
+	run.request = req
+	run.started = true
+	run.state.Status = "running"
+	run.state.Phase = "fetching_proxies"
+	run.state.Total = total
+	run.state.Concurrency = req.Concurrency
+	run.state.StartedAt = time.Now()
+	run.state.UploadURL = ""
+	run.mu.Unlock()
+	go run.execute(run.ctx, req)
+	return nil
 }
 
 func (s *Server) uploadVerificationAccounts(w http.ResponseWriter, r *http.Request) {
@@ -168,30 +214,26 @@ func (s *Server) uploadVerificationAccounts(w http.ResponseWriter, r *http.Reque
 	runID := run.state.ID
 	run.mu.Unlock()
 
-	total, err := run.queue.importReader(ctx, runID, r.Body)
+	pending, err := s.beginSavedAccountFile(decodedUploadFilename(r))
 	if err != nil {
+		respond(w, 500, map[string]string{"error": "无法创建服务器账号文件"})
+		return
+	}
+	total, err := run.queue.importReader(ctx, runID, copySavedAccountUpload(pending.file, r.Body))
+	if err != nil {
+		pending.abort()
 		respond(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.prepareVerificationRequest(&req, total); err != nil {
+	if _, err := s.finishSavedAccountFile(pending, total); err != nil {
+		run.queue.clearTasks(runID)
+		respond(w, 500, map[string]string{"error": "账号已校验但无法保存到服务器"})
+		return
+	}
+	if err := s.activateVerificationImport(run, req, total); err != nil {
 		run.queue.clearTasks(runID)
 		respond(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := run.queue.activateJob(runID, req, total); err != nil {
-		respond(w, 500, map[string]string{"error": "无法激活数据库任务"})
-		return
-	}
-	run.mu.Lock()
-	run.request = req
-	run.started = true
-	run.state.Status = "running"
-	run.state.Phase = "fetching_proxies"
-	run.state.Total = total
-	run.state.Concurrency = req.Concurrency
-	run.state.StartedAt = time.Now()
-	run.state.UploadURL = ""
-	run.mu.Unlock()
-	go run.execute(ctx, req)
 	respond(w, http.StatusAccepted, run.snapshot())
 }

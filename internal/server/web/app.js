@@ -25,7 +25,7 @@
   const form = $('run-form');
   const commonFields = ['run-mode', 'proxy-url', 'concurrency', 'timeout', 'attempts'];
   const proxyFields = ['target-url', 'total', 'proxy-count-input', 'response-mode', 'proxy-ttl'];
-  const verificationFields = ['accounts-file', 'accounts-input', 'device-max-uses', 'header-max-uses', 'register-workers', 'verify-web', 'anisette-proxy'];
+  const verificationFields = ['saved-accounts-file', 'accounts-file', 'accounts-input', 'device-max-uses', 'header-max-uses', 'register-workers', 'verify-web', 'anisette-proxy'];
   const numberFormat = new Intl.NumberFormat('zh-CN');
   let currentRun = null;
   let page = 1;
@@ -62,6 +62,11 @@
   function count(value) { return Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0; }
   function format(value) { return numberFormat.format(count(value)); }
   function verificationMode() { return $('run-mode').value === 'account_verification'; }
+  function savedAccountFileID() { return $('saved-accounts-file').value; }
+  function savedAccountCount() {
+    const option = $('saved-accounts-file').selectedOptions[0];
+    return option ? Number(option.dataset.accounts || 0) : 0;
+  }
   function isOtherVerdict(code) { return typeof code === 'string' && code.length > 0 && !PRIMARY_VERDICTS.has(code); }
   function renderOtherDetails() {
     const verifying = currentRun && currentRun.mode === 'account_verification';
@@ -320,11 +325,11 @@
     $('device-pool-target').disabled = busy || !verifying;
     $('build-devices').disabled = busy || !verifying;
     $('build-devices').textContent = deviceBuilding ? '正在初始化…' : '初始化设备池';
-    $('accounts-input').required = verifying && !selectedAccountFile;
+    $('accounts-input').required = verifying && !selectedAccountFile && !savedAccountFileID();
     $('toggle-secret').disabled = busy;
     $('start-button').disabled = busy;
-    const amount = verifying ? accountLines().length : $('total').value;
-    $('start-label').textContent = submitting ? (selectedAccountFile ? '正在流式导入…' : '正在创建任务…') : running ? '任务执行中' : verifying && selectedAccountFile ? '开始流式导入并验证' : verifying ? `开始验证 ${format(amount)} 条账号` : `开始 ${format(amount)} 路测试`;
+    const amount = verifying ? (selectedAccountFile ? 0 : savedAccountFileID() ? savedAccountCount() : accountLines().length) : $('total').value;
+    $('start-label').textContent = submitting ? (selectedAccountFile || savedAccountFileID() ? '正在流式导入…' : '正在创建任务…') : running ? '任务执行中' : verifying && selectedAccountFile ? '保存文件并开始验证' : verifying && savedAccountFileID() ? `复用文件验证 ${format(amount)} 条` : verifying ? `开始验证 ${format(amount)} 条账号` : `开始 ${format(amount)} 路测试`;
     $('mode-help').textContent = verifying ? (verifierAvailable ? '纯 Go：先复用或注册持久化设备，再执行 GSA SRP 验证；原代理测试路径不变。' : '纯 Go 验证运行时不可用。') : '代理测试模式保持现有 Go 核心逻辑不变。';
     $('mode-chip').textContent = verifying ? '校验模型' : '代理测试';
     $('proxy-help').textContent = `${serverConfigured ? '已有代理配置，输入框可留空。' : ''}${verifying ? '此模式需要 HTTP(S) 代理领取接口；设备注册与公共头默认直连。' : '支持代理 API 或 SOCKS5 地址。'} 点击“保存到本机”后刷新或重启服务仍可使用；配置保存在本机权限受限文件，不写浏览器存储。`;
@@ -418,7 +423,7 @@
     $('queued-count').textContent = `峰值 ${format(peakRequesting)} · 已取消 ${format(canceled)}`;
     const phaseLabels = {importing_accounts: '正在将账号流式写入数据库', prefetching: '正在分批获取代理', running: '正在经代理访问目标', fetching_proxies: '正在分批获取代理', registering_devices: '正在复用或注册设备', verifying_accounts: '正在验证账号', finished: '本次任务结束'};
     $('phase-label').textContent = phaseLabels[run.phase] || RUN_LABELS[run.status] || '正在执行';
-    $('proxy-count').textContent = verifying ? `IP池 总记录 ${format(run.proxy_count)} · 唯一端点 ${format(run.unique_proxy_endpoints)} · 空闲 ${format(run.proxy_idle)} · 使用中 ${format(run.proxy_in_use)} · 租约 ${format(run.proxy_leases)} · 补充中 ${format(run.proxy_fetching)} · 获取 ${format(run.proxy_fetches)} 次` : `代理池 ${format(run.proxy_count)} 个 · 获取 ${format(run.proxy_fetches)} 次`;
+    $('proxy-count').textContent = verifying ? `IP池 去重端点 ${format(run.unique_proxy_endpoints)} · 空闲 ${format(run.proxy_idle)} · 使用中 ${format(run.proxy_in_use)} · 租约 ${format(run.proxy_leases)} · 重复已丢弃 ${format(run.proxy_duplicates)} · 失败已隔离 ${format(run.proxy_rejected)} · 补充中 ${format(run.proxy_fetching)} · 获取 ${format(run.proxy_fetches)} 次` : `代理池 ${format(run.proxy_count)} 个 · 获取 ${format(run.proxy_fetches)} 次`;
     $('proxy-count').title = verifying ? '唯一端点按代理主机和端口去重，不等于独立出口 IP；设备身份持久化保存在服务端配置目录。' : `已获取 ${format(run.proxy_count)} 个代理；唯一端点 ${format(run.unique_proxy_endpoints)} 个（不等于独立出口 IP）`;
     const percent = total ? Math.min(100, completed / total * 100) : 0;
     $('completion-percent').textContent = `${percent.toFixed(1)}% 已结束（含取消）`;
@@ -597,16 +602,17 @@
     if (!proxySource && !serverConfigured) { showError('请填写代理 API URL 或 SOCKS5 地址。'); $('proxy-url').focus(); return; }
     const verifying = verificationMode();
     const accounts = accountLines();
+	const savedFileID = savedAccountFileID();
     if (verifying && !verifierAvailable) { showError('纯 Go 验证运行时不可用。'); return; }
-    if (verifying && !selectedAccountFile && accounts.length === 0) { showError('请按每行“账号----密码”填写至少一条账号。'); $('accounts-input').focus(); return; }
-    if (verifying && !selectedAccountFile && accounts.some((line) => !line.includes('----'))) { showError('账号列表中存在未使用“账号----密码”分隔的行。'); $('accounts-input').focus(); return; }
-    const total = verifying && !selectedAccountFile ? accounts.length : Number($('total').value);
+    if (verifying && !selectedAccountFile && !savedFileID && accounts.length === 0) { showError('请选择服务器文件、新文件，或按每行“账号----密码”填写至少一条账号。'); $('accounts-input').focus(); return; }
+    if (verifying && !selectedAccountFile && !savedFileID && accounts.some((line) => !line.includes('----'))) { showError('账号列表中存在未使用“账号----密码”分隔的行。'); $('accounts-input').focus(); return; }
+    const total = verifying ? (selectedAccountFile ? 0 : savedFileID ? savedAccountCount() : accounts.length) : Number($('total').value);
     const requestedConcurrency = Number($('concurrency').value);
-    const concurrency = verifying && !selectedAccountFile ? Math.min(requestedConcurrency, total) : requestedConcurrency;
+    const concurrency = verifying && total > 0 ? Math.min(requestedConcurrency, total) : requestedConcurrency;
     if (!verifying && concurrency > total) { showError('并发数不能大于总请求数。'); $('concurrency').focus(); return; }
     const requestedRegisterWorkers = Number($('register-workers').value);
     const payload = verifying ? {
-      mode: 'account_verification', proxy_api_url: proxySource, ...(selectedAccountFile ? {} : {accounts}), concurrency,
+      mode: 'account_verification', proxy_api_url: proxySource, ...(selectedAccountFile || savedFileID ? {} : {accounts}), ...(savedFileID ? {saved_account_file_id: savedFileID} : {}), concurrency,
       timeout_seconds: Number($('timeout').value), max_attempts: Number($('attempts').value),
       device_max_uses: Number($('device-max-uses').value), header_max_uses: Number($('header-max-uses').value), register_workers: requestedRegisterWorkers > 0 ? Math.min(requestedRegisterWorkers, concurrency) : requestedRegisterWorkers,
       verify_web: $('verify-web').checked, anisette_proxy: $('anisette-proxy').checked,
@@ -621,11 +627,14 @@
     const generation = ++requestGeneration;
     try {
       let snapshot;
-      if (verifying && selectedAccountFile) {
+      if (verifying && (selectedAccountFile || savedFileID)) {
         snapshot = await request('/api/verification-jobs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
         if (generation !== requestGeneration) return;
         setSnapshot(snapshot);
-        snapshot = await request(snapshot.upload_url, {method: 'PUT', headers: {'Content-Type': 'text/plain; charset=utf-8'}, body: selectedAccountFile, timeoutMs: 0});
+        if (selectedAccountFile) {
+          snapshot = await request(snapshot.upload_url, {method: 'PUT', headers: {'Content-Type': 'text/plain; charset=utf-8', 'X-Account-Filename': encodeURIComponent(selectedAccountFile.name)}, body: selectedAccountFile, timeoutMs: 0});
+          void refreshSavedAccountFiles();
+        }
       } else {
         snapshot = await request('/api/runs', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
       }
@@ -754,6 +763,7 @@
       $('accounts-file').value = '';
       $('accounts-file-note').textContent = '已切换为手动编辑；将提交文本框中的账号。';
     }
+    if (!updatingAccountPreview && savedAccountFileID()) $('saved-accounts-file').value = '';
     setFormState();
   });
   $('accounts-file').addEventListener('change', async () => {
@@ -763,6 +773,7 @@
       const previewText = await file.slice(0, 128 * 1024).text();
       const accounts = normalizeAccountLines(previewText).slice(0, 10);
       selectedAccountFile = file;
+      $('saved-accounts-file').value = '';
       updatingAccountPreview = true;
       $('accounts-input').value = accounts.slice(0, 10).join('\n');
       updatingAccountPreview = false;
@@ -773,6 +784,18 @@
     } catch (error) {
       showError(`无法读取账号文件：${error.message}`);
     }
+  });
+  $('saved-accounts-file').addEventListener('change', () => {
+    if (savedAccountFileID()) {
+      selectedAccountFile = null;
+      $('accounts-file').value = '';
+      updatingAccountPreview = true;
+      $('accounts-input').value = '';
+      updatingAccountPreview = false;
+      const option = $('saved-accounts-file').selectedOptions[0];
+      $('accounts-file-note').textContent = `将直接复用服务器文件：${option ? option.textContent : ''}`;
+    }
+    setFormState();
   });
   $('run-mode').addEventListener('change', () => {
     if (verificationMode() && Number($('concurrency').value) > 100) $('concurrency').value = '100';
@@ -805,6 +828,29 @@
   });
   window.addEventListener('pagehide', () => { requestGeneration++; stopPolling(); });
 
+  async function refreshSavedAccountFiles() {
+    try {
+      const current = savedAccountFileID();
+      const result = await request('/api/account-files');
+      const first = document.createElement('option');
+      first.value = '';
+      first.textContent = '不复用，选择新文件或手动输入';
+      const options = [first];
+      (Array.isArray(result.files) ? result.files : []).forEach((file) => {
+        const option = document.createElement('option');
+        option.value = String(file.id || '');
+        option.dataset.accounts = String(file.accounts || 0);
+        option.textContent = `${file.name || 'accounts.txt'} · ${format(file.accounts)} 条 · ${(Number(file.size || 0) / 1024 / 1024).toFixed(2)} MB`;
+        options.push(option);
+      });
+      $('saved-accounts-file').replaceChildren(...options);
+      if (options.some((option) => option.value === current)) $('saved-accounts-file').value = current;
+      setFormState();
+    } catch (error) {
+      $('accounts-file-note').textContent = `服务器文件列表读取失败：${error.message}`;
+    }
+  }
+
   async function loadConfig() {
     const proxyRevision = proxySettingsRevision;
     try {
@@ -833,6 +879,7 @@
       if (!verifierAvailable) $('run-mode').querySelector('option[value="account_verification"]').textContent = '设备注册 + 账号验证（不可用）';
       setFormState();
       void refreshDeviceInventory();
+      void refreshSavedAccountFiles();
     } catch (error) {
       if (proxyRevision === proxySettingsRevision) {
         serviceStatus(false, 'Go 服务暂不可用');
