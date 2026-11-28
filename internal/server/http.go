@@ -43,7 +43,7 @@ func (s *Server) Handler() http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
-		// This is a local operator tool. No permissive CORS or remote browser mutations.
+		// Do not enable permissive CORS; browser mutations must remain same-origin.
 		if r.Method != "GET" && r.Method != "HEAD" {
 			if origin := r.Header.Get("Origin"); origin != "" {
 				u, e := url.Parse(origin)

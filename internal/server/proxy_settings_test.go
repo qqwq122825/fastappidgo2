@@ -117,7 +117,7 @@ func TestProxySettingsValidation(t *testing.T) {
 	}
 }
 
-func TestProxySettingsLocalAndSameOriginOnly(t *testing.T) {
+func TestProxySettingsRemoteSameOriginAllowed(t *testing.T) {
 	s := New(Config{ProxySettingsPath: filepath.Join(settingsTempDir(t), "proxy-source.json")})
 	for _, test := range []struct {
 		host, peer, origin string
@@ -126,11 +126,11 @@ func TestProxySettingsLocalAndSameOriginOnly(t *testing.T) {
 		{"127.0.0.1:8080", "127.0.0.1:12345", "http://127.0.0.1:8080", 200},
 		{"localhost:8080", "127.0.0.1:12345", "", 200},
 		{"[::1]:8080", "[::1]:12345", "http://[::1]:8080", 200},
-		{"attacker.example.test:8080", "127.0.0.1:12345", "", 403},
-		{"127.0.0.1:8080", "192.0.2.1:12345", "", 403},
-		{"127.0.0.1:8080", "127.0.0.1:12345", "http://evil.example.test", 403},
-		{"127.0.0.1:8080", "127.0.0.1:12345", "https://127.0.0.1:8080", 403},
-		{"127.0.0.1:8080", "127.0.0.1:12345", "http://127.0.0.1:8080/path", 403},
+		{"69.30.245.10:50149", "198.51.100.20:23456", "http://69.30.245.10:50149", 200},
+		{"console.example.test:8080", "192.0.2.1:12345", "", 200},
+		{"69.30.245.10:50149", "198.51.100.20:23456", "http://evil.example.test", 403},
+		{"69.30.245.10:50149", "198.51.100.20:23456", "https://69.30.245.10:50149", 403},
+		{"69.30.245.10:50149", "198.51.100.20:23456", "http://69.30.245.10:50149/path", 403},
 	} {
 		for _, method := range []string{"PUT", "DELETE"} {
 			r := httptest.NewRequest(method, "http://"+test.host+"/api/settings/proxy", strings.NewReader(settingsBody(settingsFixtureSource)))

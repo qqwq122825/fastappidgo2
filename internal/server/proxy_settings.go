@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -176,24 +175,9 @@ func (s *Server) removeProxySource() error {
 	return nil
 }
 
-func settingsLoopbackHost(hostport string) bool {
-	host := hostport
-	if value, _, err := net.SplitHostPort(hostport); err == nil {
-		host = value
-	}
-	host = strings.Trim(host, "[]")
-	return strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()
-}
-
 func allowProxySettingsWrite(w http.ResponseWriter, r *http.Request) bool {
-	// Combined with Handler's same-Origin check, this also rejects DNS rebinding
-	// Host values. The endpoint deliberately does not support remote hostnames.
-	peer, _, peerError := net.SplitHostPort(r.RemoteAddr)
-	ip := net.ParseIP(peer)
-	if !settingsLoopbackHost(r.Host) || peerError != nil || ip == nil || !ip.IsLoopback() {
-		respond(w, http.StatusForbidden, map[string]string{"error": "代理配置仅允许通过本机地址修改"})
-		return false
-	}
+	// Remote operators may update the saved proxy from the public console.
+	// Keep the same-origin check so another website cannot submit the change.
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
 		scheme := "http"
