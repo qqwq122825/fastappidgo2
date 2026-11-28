@@ -30,6 +30,14 @@ go run ./cmd/server
 
 Go 服务会持久化 Anisette v3 设备身份、获取 Apple 公共头，并通过 SOCKS5 代理执行 GSA SRP `init/complete`。完成响应的 `M2` 必须通过本地校验后才会给出密码正确或双重验证结论。
 
+### 设备身份与注册顺序
+
+- 每台新设备先在本地生成随机 16 字节 `identifier`，再随机选择一款支持 High Sierra 的 2013–2016 Mac；固定使用 `Mac OS X 10.13.6`、Build `17G65` 和 `akd/1.0 CFNetwork/902.2 Darwin/17.7.0`。
+- 型号、Client-Info 和 UA 与 `identifier`、`adi_pb` 一起写入 SQLite 设备行，后续注册、公共头和账号验证始终读取同一档案。它等价于逐槽位 `device-profile.json`，但不会为千万级设备创建千万个小文件。
+- 注册按 `GsService2/lookup`、provisioning WebSocket、`midStartProvisioning`、`midFinishProvisioning` 执行；拿到 `adi_pb` 后仍保持 `registering`，只有 `/v3/get_headers` 返回的三个公共头完整时才转为可用。
+- 默认公共头复用 15 次，注册、公共头和账号验证统一使用 20 秒超时；设备默认使用上限为页面中的 100 次，达到上限后删除并重新注册，未达到上限则释放回本进程的设备池。
+- 老数据库中没有本地档案的设备无法证明注册时使用了同一型号，升级时会被清退并重新注册，不会伪造档案继续使用。
+
 ## 验证
 
 ```bash

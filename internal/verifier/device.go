@@ -32,10 +32,55 @@ type stateEnvelope struct {
 	Uses   int         `json:"uses,omitempty"`
 	State  deviceState `json:"state"`
 }
-type deviceState struct {
-	Identifier string  `json:"identifier"`
-	ADIPB      *string `json:"adi_pb"`
+type deviceProfile struct {
+	Model      string `json:"model"`
+	ClientInfo string `json:"client_info"`
+	UserAgent  string `json:"user_agent"`
 }
+type deviceState struct {
+	Identifier string        `json:"identifier"`
+	ADIPB      *string       `json:"adi_pb"`
+	Profile    deviceProfile `json:"profile"`
+}
+
+const localDeviceUserAgent = "akd/1.0 CFNetwork/902.2 Darwin/17.7.0"
+
+var localDeviceModels = [...]string{
+	"MacBookPro11,1", "MacBookPro11,2", "MacBookPro11,3", "MacBookPro11,4", "MacBookPro11,5",
+	"MacBookPro12,1", "MacBookPro13,1", "MacBookPro13,2", "MacBookPro13,3",
+	"MacBookPro14,1", "MacBookPro14,2", "MacBookPro14,3",
+	"MacBookAir6,1", "MacBookAir6,2", "MacBookAir7,1", "MacBookAir7,2",
+	"iMac14,1", "iMac14,2", "iMac14,3", "iMac14,4", "iMac15,1", "iMac16,1", "iMac16,2", "iMac17,1",
+	"Macmini7,1", "MacPro6,1",
+}
+
+func localDeviceProfile(identifier []byte) deviceProfile {
+	model := localDeviceModels[int(identifier[0])%len(localDeviceModels)]
+	return deviceProfile{
+		Model:      model,
+		ClientInfo: fmt.Sprintf("<%s> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>", model),
+		UserAgent:  localDeviceUserAgent,
+	}
+}
+
+func (p deviceProfile) valid() bool {
+	if strings.ContainsAny(p.Model+p.ClientInfo+p.UserAgent, "\r\n") || p.UserAgent != localDeviceUserAgent {
+		return false
+	}
+	wanted := false
+	for _, model := range localDeviceModels {
+		if p.Model == model {
+			wanted = true
+			break
+		}
+	}
+	return wanted && p.ClientInfo == fmt.Sprintf("<%s> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>", p.Model)
+}
+
+func (p deviceProfile) clientInfo() clientInfo {
+	return clientInfo{ClientInfo: p.ClientInfo, UserAgent: p.UserAgent}
+}
+
 type device struct {
 	slot, uses                  int
 	inUse, registering, retired bool
@@ -183,7 +228,7 @@ func (p *Pool) load(slot int) (deviceState, int, bool) {
 		return deviceState{}, 0, false
 	}
 	var env stateEnvelope
-	if json.Unmarshal(b, &env) != nil || env.Schema != 2 || env.Origin != strings.TrimRight(p.cfg.Origin, "/") {
+	if json.Unmarshal(b, &env) != nil || env.Schema != 3 || env.Origin != strings.TrimRight(p.cfg.Origin, "/") || !env.State.Profile.valid() {
 		return deviceState{}, 0, false
 	}
 	id, e := base64.StdEncoding.DecodeString(env.State.Identifier)
@@ -204,7 +249,7 @@ func (p *Pool) save(slot, uses int, st deviceState) error {
 		return e
 	}
 	_ = os.Chmod(dir, 0700)
-	b, e := json.Marshal(stateEnvelope{Schema: 2, Origin: strings.TrimRight(p.cfg.Origin, "/"), Uses: uses, State: st})
+	b, e := json.Marshal(stateEnvelope{Schema: 3, Origin: strings.TrimRight(p.cfg.Origin, "/"), Uses: uses, State: st})
 	if e != nil {
 		return e
 	}
@@ -314,18 +359,33 @@ func (p *Pool) registerReserved(ctx context.Context, providerProxy *proxyfetch.E
 		p.registrationFailed(0)
 		return nil, err
 	}
+	profile := localDeviceProfile(id)
 	p.mu.Lock()
-	slot, err := p.store.reserveRegistration(ctx, p.cfg.Capacity, id)
+	slot, err := p.store.reserveRegistration(ctx, p.cfg.Capacity, id, profile)
 	p.mu.Unlock()
 	if err != nil {
 		p.registrationFailed(0)
 		return nil, err
 	}
-	d := &device{slot: slot, inUse: true, registering: true, state: deviceState{Identifier: base64.StdEncoding.EncodeToString(id)}}
+	d := &device{slot: slot, inUse: true, registering: true, state: deviceState{Identifier: base64.StdEncoding.EncodeToString(id), Profile: profile}}
 	if err := p.provision(ctx, d, providerProxy); err != nil {
 		p.registrationFailed(slot)
 		return nil, err
 	}
+	identity, err := p.identity(ctx, d, providerProxy)
+	if err != nil {
+		p.registrationFailed(slot)
+		return nil, err
+	}
+	p.mu.Lock()
+	err = p.store.markReady(ctx, slot)
+	p.mu.Unlock()
+	if err != nil {
+		p.registrationFailed(slot)
+		return nil, err
+	}
+	d.identity = cloneIdentity(identity)
+	d.headerExpiry = time.Now().Add(p.cfg.HeaderTTL)
 	p.mu.Lock()
 	d.registering = false
 	p.registering--
@@ -537,10 +597,13 @@ func (p *Pool) provision(ctx context.Context, d *device, ep *proxyfetch.Endpoint
 		return e
 	}
 	defer tr.CloseIdleConnections()
-	info, e := p.getClientInfo(ctx, client)
+	// Keep the provider health/format check, but never let its cached machine
+	// identity replace the locally generated identity fixed at registration.
+	_, e = p.getClientInfo(ctx, client)
 	if e != nil {
 		return e
 	}
+	info := d.state.Profile.clientInfo()
 	b, e := p.request(ctx, client, "GET", p.cfg.LookupURL, nil, appleHeaders(info, d.state))
 	if e != nil {
 		return e
@@ -638,17 +701,18 @@ func (p *Pool) persistProvisioned(d *device, adi string) error {
 func (p *Pool) identity(ctx context.Context, d *device, ep *proxyfetch.Endpoint) (Identity, error) {
 	if p.cfg.Mock {
 		id, _ := base64.StdEncoding.DecodeString(d.state.Identifier)
-		return mockIdentity(id), nil
+		return mockIdentity(id, d.state.Profile), nil
 	}
 	client, tr, e := p.client(ctx, ep)
 	if e != nil {
 		return nil, e
 	}
 	defer tr.CloseIdleConnections()
-	info, e := p.getClientInfo(ctx, client)
+	_, e = p.getClientInfo(ctx, client)
 	if e != nil {
 		return nil, e
 	}
+	info := d.state.Profile.clientInfo()
 	payload, _ := json.Marshal(map[string]any{"identifier": d.state.Identifier, "adi_pb": d.state.ADIPB})
 	b, e := p.request(ctx, client, "POST", strings.TrimRight(p.cfg.Origin, "/")+"/v3/get_headers", payload, map[string]string{"Content-Type": "application/json", "User-Agent": info.UserAgent})
 	if e != nil {
@@ -672,8 +736,8 @@ func (p *Pool) identity(ctx context.Context, d *device, ep *proxyfetch.Endpoint)
 	identity["X-Apple-I-SRL-NO"] = "0"
 	return identity, nil
 }
-func mockIdentity(id []byte) Identity {
+func mockIdentity(id []byte, profile deviceProfile) Identity {
 	sum := sha256.Sum256(id)
 	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])
-	return Identity{"X-Apple-I-MD": "mock-md", "X-Apple-I-MD-M": "mock-mdm", "X-Apple-I-MD-RINFO": "17106176", "X-Apple-I-MD-LU": hex.EncodeToString(sum[:]), "X-Mme-Device-Id": uuid, "X-Mme-Client-Info": "<MacBookPro11,4> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>", "User-Agent": "akd/1.0 CFNetwork/902.2 Darwin/17.7.0", "X-Apple-Locale": "en_US"}
+	return Identity{"X-Apple-I-MD": "mock-md", "X-Apple-I-MD-M": "mock-mdm", "X-Apple-I-MD-RINFO": "17106176", "X-Apple-I-MD-LU": hex.EncodeToString(sum[:]), "X-Mme-Device-Id": uuid, "X-Mme-Client-Info": profile.ClientInfo, "User-Agent": profile.UserAgent, "X-Apple-Locale": "en_US"}
 }

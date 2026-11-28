@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSQLiteStoreMigratesLegacyJSONOnce(t *testing.T) {
@@ -18,7 +20,8 @@ func TestSQLiteStoreMigratesLegacyJSONOnce(t *testing.T) {
 	}
 	identifier := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	adi := base64.StdEncoding.EncodeToString([]byte("legacy-adi"))
-	envelope := stateEnvelope{Schema: 2, Origin: cfg.Origin, Uses: 7, State: deviceState{Identifier: identifier, ADIPB: &adi}}
+	profile := localDeviceProfile([]byte("0123456789abcdef"))
+	envelope := stateEnvelope{Schema: 3, Origin: cfg.Origin, Uses: 7, State: deviceState{Identifier: identifier, ADIPB: &adi, Profile: profile}}
 	data, _ := json.Marshal(envelope)
 	directory := filepath.Join(base, "01")
 	if err := os.MkdirAll(directory, 0700); err != nil {
@@ -38,6 +41,75 @@ func TestSQLiteStoreMigratesLegacyJSONOnce(t *testing.T) {
 	// A second open reads the database marker and must not duplicate the row.
 	if snapshot, err = Inspect(Config{Root: root, Origin: DefaultOrigin}); err != nil || snapshot.Registered != 1 {
 		t.Fatalf("second snapshot=%+v err=%v", snapshot, err)
+	}
+}
+
+func TestLocalDeviceProfileIsPersistedAndReused(t *testing.T) {
+	root := t.TempDir()
+	cfg := Config{Root: root, Origin: DefaultOrigin, Capacity: 2, Mock: true}
+	pool, err := NewPool(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.Register(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.dev.identity == nil || lease.dev.headerExpiry.IsZero() || lease.dev.headerUses != 0 {
+		t.Fatalf("device became ready before complete public headers: %+v", lease.dev)
+	}
+	first, err := lease.Identity(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lease.dev.state.Profile.valid() {
+		t.Fatalf("invalid profile: %+v", lease.dev.state.Profile)
+	}
+	wantInfo, wantUA := first["X-Mme-Client-Info"], first["User-Agent"]
+	lease.Close()
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err = NewPool(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	lease, err = pool.Acquire(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	second, err := lease.Identity(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second["X-Mme-Client-Info"] != wantInfo || second["User-Agent"] != wantUA {
+		t.Fatalf("profile changed: first=%q/%q second=%q/%q", wantInfo, wantUA, second["X-Mme-Client-Info"], second["User-Agent"])
+	}
+}
+
+func TestDeviceDefaultsMatchRegistrationFlow(t *testing.T) {
+	cfg := normalizedConfig(Config{})
+	if cfg.Timeout != 20*time.Second || cfg.HeaderMaxUses != 15 {
+		t.Fatalf("defaults timeout=%s header_uses=%d", cfg.Timeout, cfg.HeaderMaxUses)
+	}
+}
+
+func TestLocalDeviceProfilesUseCompatibleVersionAndDifferentModels(t *testing.T) {
+	first := localDeviceProfile(append([]byte{0}, make([]byte, 15)...))
+	second := localDeviceProfile(append([]byte{1}, make([]byte, 15)...))
+	if !first.valid() || !second.valid() {
+		t.Fatalf("invalid profiles: %+v %+v", first, second)
+	}
+	if first.Model == second.Model {
+		t.Fatalf("models should differ: %s", first.Model)
+	}
+	for _, profile := range []deviceProfile{first, second} {
+		if !strings.Contains(profile.ClientInfo, "Mac OS X;10.13.6;17G65") || profile.UserAgent != localDeviceUserAgent {
+			t.Fatalf("incompatible profile: %+v", profile)
+		}
 	}
 }
 

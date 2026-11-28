@@ -92,10 +92,10 @@ func normalizedConfig(cfg Config) Config {
 		cfg.Capacity = 1
 	}
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 30 * time.Second
+		cfg.Timeout = 20 * time.Second
 	}
 	if cfg.HeaderMaxUses <= 0 {
-		cfg.HeaderMaxUses = 100
+		cfg.HeaderMaxUses = 15
 	}
 	if cfg.HeaderTTL <= 0 {
 		cfg.HeaderTTL = 5 * time.Minute

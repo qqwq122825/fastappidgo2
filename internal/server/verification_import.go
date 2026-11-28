@@ -33,13 +33,13 @@ func (s *Server) prepareVerificationRequest(req *Request, total int) error {
 		req.Concurrency = min(req.Concurrency, total)
 	}
 	if req.TimeoutSeconds == 0 {
-		req.TimeoutSeconds = 10
+		req.TimeoutSeconds = 20
 	}
 	if req.MaxAttempts == 0 {
 		req.MaxAttempts = 3
 	}
 	if req.HeaderMaxUses == 0 {
-		req.HeaderMaxUses = 100
+		req.HeaderMaxUses = 15
 	}
 	if req.ProxyTTLSeconds == 0 {
 		req.ProxyTTLSeconds = 60

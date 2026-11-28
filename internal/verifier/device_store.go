@@ -62,6 +62,9 @@ func (s *deviceStore) initialize() error {
 			slot INTEGER NOT NULL,
 			identifier BLOB NOT NULL,
 			adi_pb BLOB,
+			model TEXT NOT NULL DEFAULT '',
+			client_info TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
 			uses INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL CHECK(status IN ('idle','in_use','registering')),
 			lease_until INTEGER NOT NULL DEFAULT 0,
@@ -76,7 +79,42 @@ func (s *deviceStore) initialize() error {
 			return err
 		}
 	}
+	if err := s.ensureProfileColumns(); err != nil {
+		return err
+	}
 	return s.migrateLegacyJSON()
+}
+
+func (s *deviceStore) ensureProfileColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(devices)`)
+	if err != nil {
+		return err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, kind string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, name := range []string{"model", "client_info", "user_agent"} {
+		if !columns[name] {
+			if _, err := s.db.Exec(`ALTER TABLE devices ADD COLUMN ` + name + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
+	// A profile cannot be invented for an already registered device: Apple saw
+	// its original profile. Retire such legacy rows so they are registered again.
+	_, err = s.db.Exec(`DELETE FROM devices WHERE model='' OR client_info='' OR user_agent=''`)
+	return err
 }
 
 func (s *deviceStore) recoverLeases() error {
@@ -137,7 +175,7 @@ func (s *deviceStore) migrateLegacyJSON() error {
 			continue
 		}
 		var envelope stateEnvelope
-		if json.Unmarshal(data, &envelope) != nil || envelope.Schema != 2 || envelope.Origin != s.origin || envelope.State.ADIPB == nil {
+		if json.Unmarshal(data, &envelope) != nil || envelope.Schema != 3 || envelope.Origin != s.origin || envelope.State.ADIPB == nil || !envelope.State.Profile.valid() {
 			continue
 		}
 		identifier, err := base64.StdEncoding.DecodeString(envelope.State.Identifier)
@@ -148,7 +186,7 @@ func (s *deviceStore) migrateLegacyJSON() error {
 		if err != nil || len(adi) == 0 {
 			continue
 		}
-		result, err := tx.Exec(`INSERT OR IGNORE INTO devices(origin,slot,identifier,adi_pb,uses,status,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,'idle',0,?,?)`, s.origin, slot, identifier, adi, max(0, envelope.Uses), now, now)
+		result, err := tx.Exec(`INSERT OR IGNORE INTO devices(origin,slot,identifier,adi_pb,model,client_info,user_agent,uses,status,lease_until,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'idle',0,?,?)`, s.origin, slot, identifier, adi, envelope.State.Profile.Model, envelope.State.Profile.ClientInfo, envelope.State.Profile.UserAgent, max(0, envelope.Uses), now, now)
 		if err != nil {
 			return err
 		}
@@ -200,24 +238,28 @@ func (s *deviceStore) claimIdle(ctx context.Context, maxUses int) (deviceState, 
 		condition = " AND uses < ?"
 		args = append(args, maxUses)
 	}
-	query := `UPDATE devices SET status='in_use', lease_until=?, updated_at=? WHERE origin=? AND slot=(SELECT slot FROM devices WHERE origin=? AND status='idle'` + condition + ` ORDER BY uses,slot LIMIT 1) RETURNING slot,uses,identifier,adi_pb`
+	query := `UPDATE devices SET status='in_use', lease_until=?, updated_at=? WHERE origin=? AND slot=(SELECT slot FROM devices WHERE origin=? AND status='idle'` + condition + ` ORDER BY uses,slot LIMIT 1) RETURNING slot,uses,identifier,adi_pb,model,client_info,user_agent`
 	args = append(args[:3], append([]any{s.origin}, args[3:]...)...)
 	var slot, uses int
 	var identifier, adi []byte
-	err := s.db.QueryRowContext(ctx, query, args...).Scan(&slot, &uses, &identifier, &adi)
+	var profile deviceProfile
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&slot, &uses, &identifier, &adi, &profile.Model, &profile.ClientInfo, &profile.UserAgent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return deviceState{}, 0, 0, false, nil
 	}
 	if err != nil {
 		return deviceState{}, 0, 0, false, err
 	}
-	state := deviceState{Identifier: base64.StdEncoding.EncodeToString(identifier)}
+	state := deviceState{Identifier: base64.StdEncoding.EncodeToString(identifier), Profile: profile}
 	encoded := base64.StdEncoding.EncodeToString(adi)
 	state.ADIPB = &encoded
 	return state, slot, uses, true, nil
 }
 
-func (s *deviceStore) reserveRegistration(ctx context.Context, capacity int, identifier []byte) (int, error) {
+func (s *deviceStore) reserveRegistration(ctx context.Context, capacity int, identifier []byte, profile deviceProfile) (int, error) {
+	if !profile.valid() {
+		return 0, errors.New("invalid local device profile")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -231,14 +273,14 @@ func (s *deviceStore) reserveRegistration(ctx context.Context, capacity int, ide
 		return 0, errDeviceCapacity
 	}
 	now := time.Now().Unix()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO devices(origin,slot,identifier,adi_pb,uses,status,lease_until,created_at,updated_at) VALUES(?,?,?,NULL,0,'registering',0,?,?)`, s.origin, slot, identifier, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO devices(origin,slot,identifier,adi_pb,model,client_info,user_agent,uses,status,lease_until,created_at,updated_at) VALUES(?,?,?,NULL,?,?,?,0,'registering',0,?,?)`, s.origin, slot, identifier, profile.Model, profile.ClientInfo, profile.UserAgent, now, now); err != nil {
 		return 0, err
 	}
 	return slot, tx.Commit()
 }
 
 func (s *deviceStore) finishRegistration(ctx context.Context, slot int, adi []byte) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE devices SET adi_pb=?,status='in_use',lease_until=?,updated_at=? WHERE origin=? AND slot=? AND status='registering'`, adi, time.Now().Add(time.Hour).Unix(), time.Now().Unix(), s.origin, slot)
+	result, err := s.db.ExecContext(ctx, `UPDATE devices SET adi_pb=?,updated_at=? WHERE origin=? AND slot=? AND status='registering'`, adi, time.Now().Unix(), s.origin, slot)
 	if err != nil {
 		return err
 	}
@@ -248,8 +290,19 @@ func (s *deviceStore) finishRegistration(ctx context.Context, slot int, adi []by
 	return nil
 }
 
+func (s *deviceStore) markReady(ctx context.Context, slot int) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE devices SET status='in_use',lease_until=?,updated_at=? WHERE origin=? AND slot=? AND status='registering' AND adi_pb IS NOT NULL`, time.Now().Add(time.Hour).Unix(), time.Now().Unix(), s.origin, slot)
+	if err != nil {
+		return err
+	}
+	if count, _ := result.RowsAffected(); count != 1 {
+		return fmt.Errorf("registration row not ready")
+	}
+	return nil
+}
+
 func (s *deviceStore) failRegistration(slot int) error {
-	_, err := s.db.Exec(`DELETE FROM devices WHERE origin=? AND slot=? AND status='registering'`, s.origin, slot)
+	_, err := s.db.Exec(`DELETE FROM devices WHERE origin=? AND slot=? AND status IN ('registering','in_use')`, s.origin, slot)
 	return err
 }
 
@@ -274,7 +327,7 @@ func (s *deviceStore) completeUse(slot, uses, maxUses int, state deviceState) (b
 			return false, err
 		}
 	}
-	_, err = s.db.Exec(`UPDATE devices SET identifier=?,adi_pb=?,uses=?,updated_at=? WHERE origin=? AND slot=?`, identifier, adi, uses, time.Now().Unix(), s.origin, slot)
+	_, err = s.db.Exec(`UPDATE devices SET identifier=?,adi_pb=?,model=?,client_info=?,user_agent=?,uses=?,updated_at=? WHERE origin=? AND slot=?`, identifier, adi, state.Profile.Model, state.Profile.ClientInfo, state.Profile.UserAgent, uses, time.Now().Unix(), s.origin, slot)
 	return false, err
 }
 
