@@ -28,18 +28,6 @@ type verifierRow struct {
 	AttemptHistory          []VerificationAttempt
 }
 
-const defaultVerificationRegisterWorkers = 16
-
-func effectiveVerificationRegisterWorkers(requested, workers int) int {
-	if workers < 1 {
-		return 1
-	}
-	if requested > 0 {
-		return min(requested, workers)
-	}
-	return min(defaultVerificationRegisterWorkers, workers)
-}
-
 func waitVerificationRegistrationRetry(ctx context.Context, attempt int) bool {
 	timer := time.NewTimer(time.Duration(min(max(attempt, 1), 4)) * 250 * time.Millisecond)
 	defer timer.Stop()
@@ -126,19 +114,63 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 	if workers > req.Total {
 		workers = req.Total
 	}
-	registerWorkers := effectiveVerificationRegisterWorkers(req.RegisterWorkers, workers)
-	registerGate := make(chan struct{}, registerWorkers)
 	r.mu.Lock()
-	r.state.DeviceRegisterWorkers = registerWorkers
+	// Device growth follows account concurrency directly. Each worker first
+	// claims an idle device and registers its own device only when the pool is
+	// empty; there is no separate registration gate.
+	r.state.DeviceRegisterWorkers = workers
 	r.mu.Unlock()
 	jobs := make(chan queuedVerificationAccount)
 	var wg sync.WaitGroup
+	var workersReady sync.WaitGroup
+	workersReady.Add(workers)
 	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
 			var lease *verifier.Lease
 			var proxyLease *verificationProxyLease
+			var preparedIdentity verifier.Identity
+			// Establish the worker's long-lived device before it can claim an
+			// account. With 1000 workers and 10 idle devices, exactly 10 workers
+			// claim those rows while the others independently register devices.
+			func() {
+				defer workersReady.Done()
+				if ctx.Err() != nil {
+					return
+				}
+				providerEP := (*proxyfetch.Endpoint)(nil)
+				if req.AnisetteProxy {
+					var proxyErr error
+					proxyLease, proxyErr = proxies.Acquire(ctx)
+					if proxyErr != nil {
+						return
+					}
+					providerEP = proxyLease.Endpoint()
+				}
+				l, acquireErr := pool.Acquire(ctx, providerEP)
+				if acquireErr != nil {
+					if req.AnisetteProxy && proxyLease != nil {
+						proxyLease.Reject()
+						proxyLease = nil
+					}
+					r.updateVerifierLive(pool, proxies)
+					return
+				}
+				identity, identityErr := l.Identity(ctx, providerEP)
+				if identityErr != nil {
+					l.Close()
+					if req.AnisetteProxy && proxyLease != nil {
+						proxyLease.Reject()
+						proxyLease = nil
+					}
+					r.updateVerifierLive(pool, proxies)
+					return
+				}
+				lease = l
+				preparedIdentity = identity
+				r.updateVerifierLive(pool, proxies)
+			}()
 			defer func() {
 				if lease != nil {
 					lease.Close()
@@ -200,19 +232,11 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					}
 					previousProxy = currentProxy
 					if lease == nil {
-						select {
-						case registerGate <- struct{}{}:
-						case <-ctx.Done():
-							final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "register_wait", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
-							history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, "canceled"))
-							break attemptLoop
-						}
 						providerEP := (*proxyfetch.Endpoint)(nil)
 						if req.AnisetteProxy {
 							providerEP = ep
 						}
 						l, e := pool.Acquire(ctx, providerEP)
-						<-registerGate
 						if e != nil {
 							diagnosticCode := verifier.DeviceDiagnosticCode(e)
 							if req.AnisetteProxy {
@@ -241,7 +265,12 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					if req.AnisetteProxy {
 						providerEP = ep
 					}
-					identity, e := lease.Identity(ctx, providerEP)
+					identity := preparedIdentity
+					preparedIdentity = nil
+					var e error
+					if identity == nil {
+						identity, e = lease.Identity(ctx, providerEP)
+					}
 					if e != nil {
 						if req.AnisetteProxy {
 							proxyLease.Reject()
@@ -296,6 +325,9 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 			}
 		}(worker)
 	}
+	// Do not let fast workers drain the account queue before all configured
+	// workers have established (or attempted to establish) their own device.
+	workersReady.Wait()
 	dispatchDone := make(chan error, 1)
 	go func() {
 		defer close(jobs)

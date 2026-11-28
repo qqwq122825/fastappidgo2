@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -214,15 +215,23 @@ func TestVerificationDiagnosticsAggregateAtOneHundredConcurrency(t *testing.T) {
 }
 
 func TestVerificationOneProcessThousandConcurrencyHasNoGenericOtherOrRegistrationStorm(t *testing.T) {
-	if defaultVerificationRegisterWorkers != 16 {
-		t.Fatalf("default registration worker constant=%d", defaultVerificationRegisterWorkers)
-	}
-	if got := effectiveVerificationRegisterWorkers(0, 1000); got != defaultVerificationRegisterWorkers {
-		t.Fatalf("default registration workers=%d", got)
-	}
 	provider := verificationAttemptProvider(t, "127.0.0.1", 1)
 	defer provider.Close()
 	root := t.TempDir()
+	seed, err := verifier.NewPool(verifier.Config{Root: root, Origin: verifier.DefaultOrigin, Capacity: 10, Mock: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		lease, registerErr := seed.Register(context.Background(), nil)
+		if registerErr != nil {
+			t.Fatal(registerErr)
+		}
+		lease.Close()
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s := New(Config{DeviceRoot: root, ProxySettingsPath: filepath.Join(root, "settings", "proxy.json"), VerificationMock: true})
 	accounts := make([]string, 1000)
 	for i := range accounts {
@@ -248,8 +257,8 @@ func TestVerificationOneProcessThousandConcurrencyHasNoGenericOtherOrRegistratio
 	if final.Completed != 1000 || final.Succeeded != 1000 || final.Failed != 0 || final.Canceled != 0 || final.VerificationStatus["valid"] != 1000 {
 		t.Fatalf("counts completed=%d succeeded=%d failed=%d canceled=%d statuses=%+v", final.Completed, final.Succeeded, final.Failed, final.Canceled, final.VerificationStatus)
 	}
-	if len(final.VerificationDiagnostics) != 0 || final.RegisterErrors != 0 || final.DeviceRegisterWorkers != 16 || final.PeakDeviceRegistering > 16 {
-		t.Fatalf("diagnostics=%+v register_errors=%d workers=%d peak_registering=%d", final.VerificationDiagnostics, final.RegisterErrors, final.DeviceRegisterWorkers, final.PeakDeviceRegistering)
+	if len(final.VerificationDiagnostics) != 0 || final.RegisterErrors != 0 || final.DeviceRegisterWorkers != 1000 || final.DeviceRegistered != 1000 || final.DeviceIdle != 1000 || final.DeviceInUse != 0 {
+		t.Fatalf("diagnostics=%+v register_errors=%d workers=%d peak_registering=%d registered=%d idle=%d in_use=%d", final.VerificationDiagnostics, final.RegisterErrors, final.DeviceRegisterWorkers, final.PeakDeviceRegistering, final.DeviceRegistered, final.DeviceIdle, final.DeviceInUse)
 	}
 	t.Logf("ACCEPT_1000 completed=%d succeeded=%d other=%d register_workers=%d peak_registering=%d diagnostics=%d", final.Completed, final.Succeeded, final.Failed, final.DeviceRegisterWorkers, final.PeakDeviceRegistering, len(final.VerificationDiagnostics))
 }
@@ -276,7 +285,7 @@ func TestVerificationAttemptChangedRelationRoundTripAndSnapshotIsolation(t *test
 	t.Log("CHANGED_RELATION preserved; snapshot history is isolated")
 }
 
-func TestVerificationAttemptCancellationStopsAfterOneAttempt(t *testing.T) {
+func TestVerificationCancellationDuringDevicePreparationDoesNotClaimAccount(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +322,7 @@ func TestVerificationAttemptCancellationStopsAfterOneAttempt(t *testing.T) {
 		t.Fatalf("cancel counts=%+v", final)
 	}
 	task := final.Tasks[0]
-	if task.Status != "canceled" || task.Attempt != 1 || len(task.VerificationAttempts) != 1 || task.VerificationAttempts[0].Decision != "canceled" || task.VerificationAttempts[0].Kind != "canceled" {
+	if task.Status != "canceled" || task.Attempt != 0 || len(task.VerificationAttempts) != 0 {
 		t.Fatalf("cancel task=%+v", task)
 	}
 	data, _ := json.Marshal(final)
@@ -323,7 +332,7 @@ func TestVerificationAttemptCancellationStopsAfterOneAttempt(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled SOCKS connection remained open")
 	}
-	t.Logf("CANCEL_STOP attempts=%d decision=%s failed=%d canceled=%d", task.Attempt, task.VerificationAttempts[0].Decision, final.Failed, final.Canceled)
+	t.Logf("CANCEL_DEVICE_PREP attempts=%d failed=%d canceled=%d", task.Attempt, final.Failed, final.Canceled)
 }
 
 func TestVerificationAttemptDecisionMatrix(t *testing.T) {

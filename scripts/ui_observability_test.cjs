@@ -137,20 +137,20 @@ function mixed() {
     tasks: statuses.map((code, index) => ({id: index + 1, account: `fixture-${index + 1}`, status: index === 6 ? 'queued' : ['valid', 'needs_setup', 'future_status'].includes(code) ? 'succeeded' : 'failed', verification_status: code, detail: code, attempt: 1}))});
 }
 const scenarios = {
-  async 'standalone device pool submits target and bounded registration workers'() {
+  async 'standalone device pool submits target with automatic registration concurrency'() {
     const f = fixture();
     f.handler(async (url, options) => {
       if (url === '/api/config') return {proxy_configured: true, proxy_saved: true, verifier_available: true};
       if (url === '/api/devices') return {available: 4, idle: 4, registered: 4, in_use: 0, registering: 0, source: 'persistent_store'};
-      if (url === '/api/devices/build' && options.method === 'POST') return {available: 4, idle: 4, registered: 4, in_use: 0, registering: 3, source: 'device_build', build_status: 'running', target: 10, completed: 4, failed: 0, workers: 3};
+      if (url === '/api/devices/build' && options.method === 'POST') return {available: 4, idle: 4, registered: 4, in_use: 0, registering: 6, source: 'device_build', build_status: 'running', target: 10, completed: 4, failed: 0, workers: 10};
       throw new Error(`unexpected offline fixture request ${url}`);
     });
     await f.ui.loadConfig(); await f.settle();
-    f.get('device-pool-target').value = '10'; f.get('register-workers').value = '3';
+    f.get('device-pool-target').value = '10';
     await f.click('build-devices');
     const posts = f.requests.filter(item => item.url === '/api/devices/build' && item.method === 'POST');
     assert.equal(posts.length, 1); const payload = JSON.parse(posts[0].body);
-    assert.equal(payload.target, 10); assert.equal(payload.register_workers, 3); assert.equal(payload.anisette_proxy, false);
+    assert.equal(payload.target, 10); assert.equal(Object.hasOwn(payload, 'register_workers'), false); assert.equal(payload.anisette_proxy, false);
     assert.match(f.get('device-clear-status').textContent, /4 \/ 10/);
     assert.equal(f.get('build-devices').disabled, true); assert.ok(!f.requests.some(item => item.url === '/api/runs'));
   },

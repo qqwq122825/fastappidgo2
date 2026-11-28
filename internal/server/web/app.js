@@ -25,7 +25,7 @@
   const form = $('run-form');
   const commonFields = ['run-mode', 'proxy-url', 'concurrency', 'timeout', 'attempts'];
   const proxyFields = ['target-url', 'total', 'proxy-count-input', 'response-mode', 'proxy-ttl'];
-  const verificationFields = ['saved-accounts-file', 'accounts-file', 'accounts-input', 'device-max-uses', 'header-max-uses', 'register-workers', 'verify-web', 'anisette-proxy'];
+  const verificationFields = ['saved-accounts-file', 'accounts-file', 'accounts-input', 'device-max-uses', 'header-max-uses', 'verify-web', 'anisette-proxy'];
   const numberFormat = new Intl.NumberFormat('zh-CN');
   let currentRun = null;
   let page = 1;
@@ -459,7 +459,7 @@
     $('heap-size').textContent = `Go 堆 ${sampled ? memory(resources.heap_bytes) : '—'}`;
     const base = currentRun && currentRun.mode === 'account_verification' ? '设备注册、公共头与 GSA SRP 验证均在当前 Go 服务进程内运行。' : 'Go 服务进程实测 · 单核满载 = 100%，多核可超过 100%。瞬时/峰值最小采样窗口250ms，避免结束短窗口尖峰。';
     const cores = (value) => Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value).toFixed(2) : '—';
-    const registration = currentRun && currentRun.mode === 'account_verification' ? ` 设备注册有界并发 ${format(currentRun.device_register_workers || 0)}，当前/峰值 ${format(currentRun.device_registering || 0)} / ${format(currentRun.peak_device_registering || 0)}。` : '';
+    const registration = currentRun && currentRun.mode === 'account_verification' ? ` 设备按需扩容并发 ${format(currentRun.device_register_workers || 0)}，当前/峰值 ${format(currentRun.device_registering || 0)} / ${format(currentRun.peak_device_registering || 0)}。` : '';
     $('resource-note').textContent = sampled ? `${base}${registration} 调度上限 GOMAXPROCS=${format(resources.gomaxprocs)}，当前/平均/峰值使用 ${cores(resources.cpu_used_cores)} / ${cores(resources.cpu_average_cores)} / ${cores(resources.cpu_peak_cores)} 核；整机 ${format(resources.cpu_cores)} 个逻辑核占比 ${percent(resources.cpu_machine_percent)}。不包含浏览器、代理和目标服务器。` : `${base} 不包含浏览器、代理和目标服务器。`;
   }
   function filteredTasks() {
@@ -610,11 +610,10 @@
     const requestedConcurrency = Number($('concurrency').value);
     const concurrency = verifying && total > 0 ? Math.min(requestedConcurrency, total) : requestedConcurrency;
     if (!verifying && concurrency > total) { showError('并发数不能大于总请求数。'); $('concurrency').focus(); return; }
-    const requestedRegisterWorkers = Number($('register-workers').value);
     const payload = verifying ? {
       mode: 'account_verification', proxy_api_url: proxySource, ...(selectedAccountFile || savedFileID ? {} : {accounts}), ...(savedFileID ? {saved_account_file_id: savedFileID} : {}), concurrency,
       timeout_seconds: Number($('timeout').value), max_attempts: Number($('attempts').value),
-      device_max_uses: Number($('device-max-uses').value), header_max_uses: Number($('header-max-uses').value), register_workers: requestedRegisterWorkers > 0 ? Math.min(requestedRegisterWorkers, concurrency) : requestedRegisterWorkers,
+      device_max_uses: Number($('device-max-uses').value), header_max_uses: Number($('header-max-uses').value),
       verify_web: $('verify-web').checked, anisette_proxy: $('anisette-proxy').checked,
     } : {
       mode: 'proxy_test', proxy_api_url: proxySource, target_url: $('target-url').value.trim(),
@@ -704,9 +703,7 @@
   async function buildDevices() {
     if (!verificationMode() || deviceBuilding || deviceClearing || submitting || proxySaving || runActive()) return;
     const target = Number($('device-pool-target').value);
-    const requestedWorkers = Number($('register-workers').value);
     if (!Number.isInteger(target) || target < 1 || target > 10000000) { showError('设备池数量必须是 1..10000000 的整数。'); $('device-pool-target').focus(); return; }
-    if (!Number.isInteger(requestedWorkers) || requestedWorkers < 0 || requestedWorkers > Math.min(target, 4000)) { showError('设备注册并发必须为 0..min(设备池数量, 4000)；0 默认最多使用 16 路。'); $('register-workers').focus(); return; }
     const proxySource = $('proxy-url').value.trim();
     if ($('anisette-proxy').checked && !proxySource && !serverConfigured) { showError('设备注册走代理时，请先填写或保存代理来源。'); $('proxy-url').focus(); return; }
     deviceBuilding = true;
@@ -716,7 +713,7 @@
     showError('');
     setFormState();
     try {
-      const value = await request('/api/devices/build', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({target, register_workers: requestedWorkers, proxy_api_url: proxySource, timeout_seconds: Number($('timeout').value), max_attempts: Number($('attempts').value), proxy_ttl_seconds: Number($('proxy-ttl').value), anisette_proxy: $('anisette-proxy').checked})});
+      const value = await request('/api/devices/build', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({target, proxy_api_url: proxySource, timeout_seconds: Number($('timeout').value), max_attempts: Number($('attempts').value), proxy_ttl_seconds: Number($('proxy-ttl').value), anisette_proxy: $('anisette-proxy').checked})});
       renderDeviceStats(value, value.source);
     } catch (error) {
       deviceBuilding = false;
