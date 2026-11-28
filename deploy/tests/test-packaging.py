@@ -209,14 +209,16 @@ def validate(path: Path) -> dict:
             parser = configparser.RawConfigParser(strict=False)
             parser.read_string(unit_text)
             user = parser.get("Service", "User", fallback="").strip()
+            nofile = parser.getint("Service", "LimitNOFILE", fallback=0)
         except (UnicodeDecodeError, configparser.Error):
             raise InvalidPackage("systemd unit is invalid UTF-8/INI") from None
         require(bool(user) and user not in ("root", "0"), "systemd service must have an explicit non-root User")
         require(bool(parser.get("Service", "ExecStart", fallback="").strip()), "systemd unit has no ExecStart")
+        require(nofile >= 65535, "systemd unit open-file limit must be at least 65535")
         serve = files["serve.sh"][1].decode("utf-8", errors="replace")
         require(bool(re.search(r"exec[^\n]+[ \t]-addr[ \t]+127\.0\.0\.1:18080(?:[ \t\r\n]|$)", serve)), "serve.sh has no fixed loopback18080 exec")
         checked["loopback_default"] = "127.0.0.1:18080 (serve.sh explicit exec flag)"
-        checked["systemd_unit"] = {"explicit_nonroot_user": user, "executed": False,
+        checked["systemd_unit"] = {"explicit_nonroot_user": user, "limit_nofile": nofile, "executed": False,
                                    "requires_manual_semantic_review": True}
         require(bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,79}\n?", files["VERSION"][1].decode("ascii", errors="replace"))),
                 "VERSION is not a safe single release identifier")
@@ -275,7 +277,7 @@ set_link "$PREVIOUS" "$BASE/current"
         values["install.sh"] = b"#!/bin/sh\nif broken\n"
     values.update({"VERSION": b"1.0.0\n", "README.md": b"offline test fixture\n",
                    "proxyflow.env.example": b"ADDR=127.0.0.1:18080\n",
-                   "proxyflow.service": b"[Service]\nUser=proxyflow\nExecStart=/opt/proxyflow/current/run.sh\n",
+                   "proxyflow.service": b"[Service]\nUser=proxyflow\nExecStart=/opt/proxyflow/current/run.sh\nLimitNOFILE=65535\n",
                    "bin/linux-amd64/proxyflow": fake_elf(62), "bin/linux-arm64/proxyflow": fake_elf(arm_machine)})
     manifest = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in values.items())
     if corrupt:

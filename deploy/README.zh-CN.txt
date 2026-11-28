@@ -65,9 +65,33 @@ systemd 安装还需要 systemctl、getent、groupadd、useradd（Ubuntu/Debian 
 
      sudo ./install.sh
      sudo systemctl status proxyflow --no-pager
+     sudo systemctl show proxyflow --property=LimitNOFILE --value
      curl --fail --silent --show-error --connect-timeout 3 --max-time 5 http://127.0.0.1:18080/healthz
 
 /healthz 正常返回包含 "ok":true 的 JSON。它只检查本机服务，不调用取代理 API，也不测试 Google。
+上面的 LimitNOFILE 应返回 65535；这是 3000 验证并发的最低建议基线，为 socket、SQLite WAL、日志和运行时文件留出余量。若仍显示 4095/4096，不要直接跑 3000 并发；先检查实际运行单元和进程限制：
+
+     sudo systemctl cat proxyflow
+     pid=$(systemctl show proxyflow --property=MainPID --value)
+     grep 'Max open files' "/proc/$pid/limits"
+
+如果是早期手工安装或自定义服务名（例如 fastgo2.service），不要只修改当前 shell 的 ulimit；应为实际 systemd 单元添加持久化 drop-in：
+
+     sudo systemctl edit fastgo2
+
+写入并保存：
+
+     [Service]
+     LimitNOFILE=65535
+
+然后执行并复核实际进程：
+
+     sudo systemctl daemon-reload
+     sudo systemctl restart fastgo2
+     sudo systemctl show fastgo2 --property=LimitNOFILE --value
+     pid=$(systemctl show fastgo2 --property=MainPID --value)
+     grep 'Max open files' "/proc/$pid/limits"
+
 安装和启动脚本不自动领取付费代理、不自动测试 Google；需要你在网页明确点击执行。
 健康检查通过也不代表代理质量、Google 连通性或 1000 并发测试已经通过。
 
@@ -107,6 +131,7 @@ systemd 安装还需要 systemctl、getent、groupadd、useradd（Ubuntu/Debian 
 
 不要与上面的 systemd 实例同时启动，否则都会争用 127.0.0.1:18080。
 run.sh 明确拒绝 root：它会 source 普通用户自行管理的 env 文件，只允许普通用户使用。
+非 systemd 模式会尝试把当前 shell 的软限制提到 65535；如果当前用户的硬限制不允许，脚本会显示警告，高并发前需由管理员调整 limits.conf/PAM 或改用 systemd。
 若面板终端当前是 root，推荐 sudo ./install.sh 的 systemd 方案；服务的 EnvironmentFile 只解析环境配置，不执行 shell。
 解压目录内必须已创建并正确填写 proxyflow.env，权限建议 600。
 
@@ -150,7 +175,8 @@ PID： ./runtime/proxyflow.pid
 六、真实测试与本机/国外主机 A/B 对比
 
 页面点击执行可能消耗付费代理额度；安装、启动、健康检查都不会替你点击测试。
-当前程序上限是并发 2000、每轮总任务 10000；总任务数 10000 不等于支持 10000 并发。
+当前程序验证并发上限是 4000；账号总量使用 SQLite 任务队列，不再受 10000 条的业务上限限制。代理链路测试仍保持每轮总任务 10000 的上限。总任务量不等于可同时并发量。
+即使 LimitNOFILE=65535，也不代表 3000 并发必然稳定；它只解决文件描述符基础门槛。仍需从 50/100 并发小流量逐步提升，观察 FD、RSS、CPU、代理供应方限流和上游网络。
 是否能稳定达到某个并发，还取决于该主机 FD/内存/CPU、代理入口限流与上游网络。
 
 建议先确认 healthz，再手动做少量测试；需要对比时控制变量：

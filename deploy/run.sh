@@ -27,6 +27,15 @@ set -a
 . ./proxyflow.env
 set +a
 case "${PROXY_API_URL:-}" in ''|*REPLACE_ME*|*.invalid*) echo 'Configure real provider credentials first; nothing started.' >&2; exit 2;; esac
+# systemd sets this through LimitNOFILE. In portable mode, try to raise the
+# current shell's soft limit without ever lowering a larger existing value.
+FD_SOFT=$(ulimit -n)
+case "$FD_SOFT" in
+ ''|*[!0-9]*) echo "Warning: cannot determine open-file soft limit ($FD_SOFT)." >&2;;
+ *) if [ "$FD_SOFT" -lt 65535 ] && ! ulimit -n 65535 2>/dev/null; then
+      echo "Warning: open-file soft limit remains $FD_SOFT; high concurrency may be rejected. Ask the administrator to raise it to at least 65535." >&2
+    fi;;
+esac
 nohup ./serve.sh > runtime/proxyflow.log 2>&1 &
 PID=$!
 printf '%s\n' "$PID" > runtime/proxyflow.pid

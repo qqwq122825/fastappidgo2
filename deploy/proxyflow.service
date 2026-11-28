@@ -15,7 +15,9 @@ Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
 KillSignal=SIGTERM
-LimitNOFILE=32768
+# 3000 workers may hold more than one socket/FD each while SQLite WAL,
+# logs and the runtime also consume descriptors. Keep a practical reserve.
+LimitNOFILE=65535
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
