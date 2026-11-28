@@ -1,0 +1,39 @@
+package server
+
+import (
+	"context"
+	"embed"
+	"sync"
+)
+
+//go:embed web/*
+var assets embed.FS
+
+type Server struct {
+	cfg      Config
+	mu       sync.Mutex
+	runs     map[string]*Run
+	order    []string
+	stopping bool
+}
+
+func New(cfg Config) *Server { return &Server{cfg: cfg, runs: make(map[string]*Run)} }
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.stopping = true
+	runs := make([]*Run, 0, len(s.runs))
+	for _, r := range s.runs {
+		r.cancel()
+		runs = append(runs, r)
+	}
+	s.mu.Unlock()
+	for _, r := range runs {
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}

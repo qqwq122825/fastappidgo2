@@ -1,0 +1,30 @@
+# Managed by ProxyFlow deployment package
+[Unit]
+Description=ProxyFlow Go SOCKS5 concurrency console (loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=proxyflow
+Group=proxyflow
+WorkingDirectory=/opt/proxyflow/current
+EnvironmentFile=/etc/proxyflow/proxyflow.env
+ExecStart=/opt/proxyflow/current/serve.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+LimitNOFILE=32768
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
