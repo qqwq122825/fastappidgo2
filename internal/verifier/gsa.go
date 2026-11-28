@@ -68,7 +68,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 		result.Detail = detail
 		result.Kind = kindFor(verdict)
 		result.DiagnosticCode = fmt.Sprintf("apple_ec_%d", ec)
-		if verdict == "wrong_password" {
+		if verdict == "wrong_password" && ec != 22421 && ec != -22421 {
 			result.Status = "error"
 			result.Kind = "protocol"
 			result.Detail = "初始化阶段尚未提交密码证明，不能判定密码错误"

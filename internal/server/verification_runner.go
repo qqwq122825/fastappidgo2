@@ -298,6 +298,10 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					reacquire := verificationReacquiresProxy(final)
 					decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, reacquire)
 					history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
+					if verificationInvalidatesHeaders(final) && lease != nil {
+						lease.InvalidateHeaders()
+						preparedIdentity = nil
+					}
 					if reacquire {
 						proxyLease.Reject()
 						proxyLease = nil
@@ -306,6 +310,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 						break
 					}
 				}
+				final = finalizeVerificationAttempts(final, attempts, req.MaxAttempts)
 				if lease != nil && lease.Complete() {
 					lease.Close()
 					lease = nil

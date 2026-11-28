@@ -359,8 +359,22 @@ func TestVerificationAttemptDecisionMatrix(t *testing.T) {
 
 func TestVerificationReacquiresProxyForAppleEC22421(t *testing.T) {
 	for _, ec := range []int{22421, -22421} {
-		if !verificationReacquiresProxy(verifier.Result{Kind: "protocol", AppleEC: &ec}) {
+		result := verifier.Result{Status: "error", Kind: "protocol", AppleEC: &ec}
+		if !verificationReacquiresProxy(result) {
 			t.Fatalf("ec=%d did not request a new proxy lease", ec)
+		}
+		if !verificationInvalidatesHeaders(result) {
+			t.Fatalf("ec=%d did not invalidate public headers", ec)
+		}
+		if got := finalizeVerificationAttempts(result, 2, 3); got.Status != "error" {
+			t.Fatalf("ec=%d finalized before retry exhaustion: %+v", ec, got)
+		}
+		if got := finalizeVerificationAttempts(result, 3, 3); got.Status != "timeout" || got.Kind != "timeout" {
+			t.Fatalf("ec=%d exhausted result=%+v", ec, got)
+		}
+		conclusive := verifier.Result{Status: "wrong_password", AppleEC: &ec}
+		if verificationReacquiresProxy(conclusive) || finalizeVerificationAttempts(conclusive, 3, 3).Status != "wrong_password" {
+			t.Fatalf("ec=%d explicit password verdict was overwritten", ec)
 		}
 	}
 }

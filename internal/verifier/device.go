@@ -446,6 +446,21 @@ func (l *Lease) Close() {
 	}
 	l.pool.mu.Unlock()
 }
+
+// InvalidateHeaders expires only the cached public headers. The registered
+// device and its persisted provisioning material remain available.
+func (l *Lease) InvalidateHeaders() {
+	if l == nil || l.pool == nil {
+		return
+	}
+	l.pool.mu.Lock()
+	l.dev.identity = nil
+	l.dev.headerUses = 0
+	l.dev.headerExpiry = time.Time{}
+	l.pool.signalLocked()
+	l.pool.mu.Unlock()
+}
+
 func (l *Lease) Identity(ctx context.Context, providerProxy *proxyfetch.Endpoint) (Identity, error) {
 	for {
 		l.pool.mu.Lock()

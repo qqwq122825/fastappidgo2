@@ -25,7 +25,7 @@ type VerificationAttempt struct {
 }
 
 func verificationReacquiresProxy(result verifier.Result) bool {
-	if result.AppleEC != nil && (*result.AppleEC == 22421 || *result.AppleEC == -22421) {
+	if verificationIsAppleEC22421(result) {
 		return true
 	}
 	switch result.Kind {
@@ -33,6 +33,23 @@ func verificationReacquiresProxy(result verifier.Result) bool {
 		return true
 	}
 	return false
+}
+
+func verificationInvalidatesHeaders(result verifier.Result) bool {
+	return verificationIsAppleEC22421(result)
+}
+
+func verificationIsAppleEC22421(result verifier.Result) bool {
+	return result.Status == "error" && result.AppleEC != nil && (*result.AppleEC == 22421 || *result.AppleEC == -22421)
+}
+
+func finalizeVerificationAttempts(result verifier.Result, attempt, maxAttempts int) verifier.Result {
+	if attempt >= maxAttempts && verificationIsAppleEC22421(result) {
+		result.Status = "timeout"
+		result.Kind = "timeout"
+		result.Detail = "设备/请求环境异常，重试耗尽（Apple ec=-22421）"
+	}
+	return result
 }
 
 func verificationAttemptDecision(result verifier.Result, attempt, maxAttempts int, reacquire bool) string {
