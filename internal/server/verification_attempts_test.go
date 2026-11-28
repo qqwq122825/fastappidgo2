@@ -357,6 +357,14 @@ func TestVerificationAttemptDecisionMatrix(t *testing.T) {
 	t.Log("DECISIONS same/reacquire/exhausted/conclusive/canceled verified")
 }
 
+func TestVerificationReacquiresProxyForAppleEC22421(t *testing.T) {
+	for _, ec := range []int{22421, -22421} {
+		if !verificationReacquiresProxy(verifier.Result{Kind: "protocol", AppleEC: &ec}) {
+			t.Fatalf("ec=%d did not request a new proxy lease", ec)
+		}
+	}
+}
+
 func verifierResult(status, kind string) verifier.Result {
 	return verifier.Result{Status: status, Kind: kind}
 }

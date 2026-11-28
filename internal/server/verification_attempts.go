@@ -25,6 +25,9 @@ type VerificationAttempt struct {
 }
 
 func verificationReacquiresProxy(result verifier.Result) bool {
+	if result.AppleEC != nil && (*result.AppleEC == 22421 || *result.AppleEC == -22421) {
+		return true
+	}
 	switch result.Kind {
 	case "network", "timeout", "tls", "proxy":
 		return true
