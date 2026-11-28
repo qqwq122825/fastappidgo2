@@ -15,7 +15,7 @@ func TestSample(t *testing.T) {
 	if first.CPUPercent != 0 || first.Samples != 1 {
 		t.Fatalf("bad first CPU sample: %+v", first)
 	}
-	if first.HeapBytes == 0 || first.Goroutines < 1 || first.CPUCores != runtime.NumCPU() {
+	if first.HeapBytes == 0 || first.Goroutines < 1 || first.CPUCores != runtime.NumCPU() || first.GOMAXPROCS != runtime.GOMAXPROCS(0) {
 		t.Fatalf("missing runtime information: %+v", first)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -28,6 +28,9 @@ func TestSample(t *testing.T) {
 	}
 	if second.CPUMachinePercent != second.CPUPercent/float64(second.CPUCores) {
 		t.Fatal("incorrect machine-normalized CPU")
+	}
+	if second.CPUUsedCores != second.CPUPercent/100 || second.CPUAverageCores != second.CPUAveragePercent/100 || second.CPUPeakCores != second.CPUPeakPercent/100 {
+		t.Fatal("incorrect CPU core equivalents")
 	}
 	if second.RSSPeakBytes < first.RSSPeakBytes || second.GoroutinesPeak < second.Goroutines {
 		t.Fatal("nonmonotonic peak")
@@ -51,7 +54,7 @@ func TestSample(t *testing.T) {
 	if err := json.Unmarshal(encoded, &fields); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"cpu_percent", "cpu_sample_window_ms", "cpu_average_percent", "cpu_peak_percent", "cpu_machine_percent", "rss_bytes", "rss_peak_bytes", "heap_bytes", "goroutines", "goroutines_peak", "open_fds", "cpu_cores", "samples"} {
+	for _, name := range []string{"cpu_percent", "cpu_sample_window_ms", "cpu_average_percent", "cpu_peak_percent", "cpu_used_cores", "cpu_average_cores", "cpu_peak_cores", "cpu_machine_percent", "rss_bytes", "rss_peak_bytes", "heap_bytes", "goroutines", "goroutines_peak", "open_fds", "cpu_cores", "gomaxprocs", "samples"} {
 		if _, ok := fields[name]; !ok {
 			t.Fatalf("missing JSON field %s", name)
 		}

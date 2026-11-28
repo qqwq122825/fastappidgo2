@@ -27,6 +27,9 @@ type Stats struct {
 	CPUSampleWindowMS float64 `json:"cpu_sample_window_ms"`
 	CPUAveragePercent float64 `json:"cpu_average_percent"`
 	CPUPeakPercent    float64 `json:"cpu_peak_percent"`
+	CPUUsedCores      float64 `json:"cpu_used_cores"`
+	CPUAverageCores   float64 `json:"cpu_average_cores"`
+	CPUPeakCores      float64 `json:"cpu_peak_cores"`
 	CPUMachinePercent float64 `json:"cpu_machine_percent"`
 	RSSBytes          uint64  `json:"rss_bytes"`
 	RSSPeakBytes      uint64  `json:"rss_peak_bytes"`
@@ -35,6 +38,7 @@ type Stats struct {
 	GoroutinesPeak    int     `json:"goroutines_peak"`
 	OpenFDs           int     `json:"open_fds"`
 	CPUCores          int     `json:"cpu_cores"`
+	GOMAXPROCS        int     `json:"gomaxprocs"`
 	Samples           uint64  `json:"samples"`
 }
 
@@ -119,8 +123,9 @@ func (s *Sampler) Sample() Stats {
 	cores := max(runtime.NumCPU(), 1)
 	return Stats{
 		CPUPercent: s.instantCPU, CPUSampleWindowMS: float64(s.cpuWindow) / float64(time.Millisecond), CPUAveragePercent: s.averageCPU, CPUPeakPercent: s.peakCPU,
+		CPUUsedCores: s.instantCPU / 100, CPUAverageCores: s.averageCPU / 100, CPUPeakCores: s.peakCPU / 100,
 		CPUMachinePercent: s.instantCPU / float64(cores), RSSBytes: rss, RSSPeakBytes: s.peakRSS,
 		HeapBytes: mem.HeapAlloc, Goroutines: goroutines, GoroutinesPeak: s.peakGoroutines,
-		OpenFDs: openFDs(), CPUCores: cores, Samples: s.samples,
+		OpenFDs: openFDs(), CPUCores: cores, GOMAXPROCS: runtime.GOMAXPROCS(0), Samples: s.samples,
 	}
 }
