@@ -79,28 +79,29 @@ type Task struct {
 	TotalElapsedMS       int64                 `json:"total_elapsed_ms"`
 }
 type Snapshot struct {
-	Mode               string         `json:"mode"`
-	VerificationStatus map[string]int `json:"verification_statuses,omitempty"`
-	DeviceRegistered   int            `json:"device_registered,omitempty"`
-	DeviceAvailable    int            `json:"device_available,omitempty"`
-	DeviceIdle         int            `json:"device_idle,omitempty"`
-	DeviceInUse        int            `json:"device_in_use,omitempty"`
-	DeviceRegistering  int            `json:"device_registering,omitempty"`
-	DeviceRetired      int            `json:"device_retired,omitempty"`
-	RegisterErrors     int            `json:"register_errors,omitempty"`
-	ProxyIdle          int            `json:"proxy_idle,omitempty"`
-	ProxyInUse         int            `json:"proxy_in_use,omitempty"`
-	ProxyLeases        int            `json:"proxy_leases,omitempty"`
-	ProxyFetching      int            `json:"proxy_fetching,omitempty"`
-	ProxyExpired       int            `json:"proxy_expired,omitempty"`
-	ResultFile         string         `json:"result_file,omitempty"`
-	NetworkDiagnostics bool           `json:"network_diagnostics"`
-	ResponseMode       string         `json:"response_mode"`
-	PrefetchMS         int64          `json:"prefetch_ms"`
-	ExecutionMS        int64          `json:"execution_ms"`
-	StartSpreadMS      float64        `json:"start_spread_ms"`
-	FirstWaveSize      int            `json:"first_wave_size"`
-	FirstWaveStarted   int            `json:"first_wave_started"`
+	Mode                    string         `json:"mode"`
+	VerificationStatus      map[string]int `json:"verification_statuses,omitempty"`
+	VerificationDiagnostics map[string]int `json:"verification_diagnostics,omitempty"`
+	DeviceRegistered        int            `json:"device_registered,omitempty"`
+	DeviceAvailable         int            `json:"device_available,omitempty"`
+	DeviceIdle              int            `json:"device_idle,omitempty"`
+	DeviceInUse             int            `json:"device_in_use,omitempty"`
+	DeviceRegistering       int            `json:"device_registering,omitempty"`
+	DeviceRetired           int            `json:"device_retired,omitempty"`
+	RegisterErrors          int            `json:"register_errors,omitempty"`
+	ProxyIdle               int            `json:"proxy_idle,omitempty"`
+	ProxyInUse              int            `json:"proxy_in_use,omitempty"`
+	ProxyLeases             int            `json:"proxy_leases,omitempty"`
+	ProxyFetching           int            `json:"proxy_fetching,omitempty"`
+	ProxyExpired            int            `json:"proxy_expired,omitempty"`
+	ResultFile              string         `json:"result_file,omitempty"`
+	NetworkDiagnostics      bool           `json:"network_diagnostics"`
+	ResponseMode            string         `json:"response_mode"`
+	PrefetchMS              int64          `json:"prefetch_ms"`
+	ExecutionMS             int64          `json:"execution_ms"`
+	StartSpreadMS           float64        `json:"start_spread_ms"`
+	FirstWaveSize           int            `json:"first_wave_size"`
+	FirstWaveStarted        int            `json:"first_wave_started"`
 
 	Resources            resources.Stats `json:"resources"`
 	ProxyFetches         int             `json:"proxy_fetches"`
@@ -158,6 +159,12 @@ func (r *Run) snapshotPage(offset, limit int, filter, verdict string) Snapshot {
 			v.VerificationStatus[key] = value
 		}
 	}
+	if r.state.VerificationDiagnostics != nil {
+		v.VerificationDiagnostics = make(map[string]int, len(r.state.VerificationDiagnostics))
+		for key, value := range r.state.VerificationDiagnostics {
+			v.VerificationDiagnostics[key] = value
+		}
+	}
 	queue := r.queue
 	if queue == nil {
 		v.Tasks = make([]Task, len(r.state.Tasks))
@@ -178,6 +185,7 @@ func (r *Run) snapshotPage(offset, limit int, filter, verdict string) Snapshot {
 			v.Failed = summary.Failed
 			v.Canceled = summary.Canceled
 			v.VerificationStatus = summary.VerificationStatus
+			v.VerificationDiagnostics = summary.VerificationDiagnostics
 			if v.Status == "running" {
 				v.Active = summary.Active
 			}

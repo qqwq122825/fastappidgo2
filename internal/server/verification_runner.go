@@ -96,7 +96,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 	r.mu.Lock()
 	ps := proxies.Snapshot()
 	r.state.ProxyCount = ps.Total
-	r.state.UniqueProxyEndpoints = ps.Total
+	r.state.UniqueProxyEndpoints = ps.Unique
 	r.state.Phase = "registering_devices"
 	r.mu.Unlock()
 	workers := req.Concurrency
@@ -151,9 +151,9 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 						var proxyErr error
 						proxyLease, proxyErr = proxies.Acquire(ctx)
 						if proxyErr != nil {
-							final = verifier.Result{Status: "error", Kind: "proxy", Stage: "acquire", Detail: "代理池暂不可用", Attempts: attempt}
+							final = verifier.Result{Status: "error", Kind: "proxy", Stage: "acquire", Detail: "代理池暂不可用（诊断码：proxy_pool_unavailable）", DiagnosticCode: "proxy_pool_unavailable", Attempts: attempt}
 							if ctx.Err() != nil {
-								final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "acquire", Detail: "请求已取消", Attempts: attempt}
+								final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "acquire", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
 							}
 							decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, true)
 							history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
@@ -180,7 +180,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 						select {
 						case registerGate <- struct{}{}:
 						case <-ctx.Done():
-							final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "register_wait", Detail: "请求已取消", Attempts: attempt}
+							final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "register_wait", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
 							history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, "canceled"))
 							break attemptLoop
 						}
@@ -193,9 +193,9 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 						if e != nil {
 							proxyLease.Close()
 							proxyLease = nil
-							final = verifier.Result{Status: "error", Kind: "anisette", Stage: "register", Detail: "设备注册失败", Attempts: attempt}
+							final = verifier.Result{Status: "error", Kind: "anisette", Stage: "register", Detail: "设备注册失败（诊断码：device_registration_failed）", DiagnosticCode: "device_registration_failed", Attempts: attempt}
 							if ctx.Err() != nil {
-								final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "register", Detail: "请求已取消", Attempts: attempt}
+								final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "register", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
 							}
 							decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, true)
 							history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
@@ -216,9 +216,9 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 					if e != nil {
 						proxyLease.Close()
 						proxyLease = nil
-						final = verifier.Result{Status: "error", Kind: "anisette", Stage: "headers", Detail: "设备公共头获取失败", Attempts: attempt}
+						final = verifier.Result{Status: "error", Kind: "anisette", Stage: "headers", Detail: "设备公共头获取失败（诊断码：device_headers_failed）", DiagnosticCode: "device_headers_failed", Attempts: attempt}
 						if ctx.Err() != nil {
-							final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "headers", Detail: "请求已取消", Attempts: attempt}
+							final = verifier.Result{Status: "canceled", Kind: "canceled", Stage: "headers", Detail: "请求已取消", DiagnosticCode: "context_canceled", Attempts: attempt}
 						}
 						decision := verificationAttemptDecision(final, attempt, req.MaxAttempts, true)
 						history = append(history, makeVerificationAttempt(attempt, attemptStarted, final, proxyAction, proxyRelation, decision))
@@ -321,6 +321,7 @@ func (r *Run) updateVerifierLive(pool *verifier.Pool, proxies *verificationProxy
 	r.state.DeviceRetired = s.Retired
 	r.state.RegisterErrors = s.RegisterErrors
 	r.state.ProxyCount = ps.Total
+	r.state.UniqueProxyEndpoints = ps.Unique
 	r.state.ProxyIdle = ps.Idle
 	r.state.ProxyInUse = ps.InUse
 	r.state.ProxyLeases = ps.Leases
@@ -385,6 +386,14 @@ func (r *Run) applyVerificationIndex(index int, row verifierRow) {
 		task.ErrorCode = "verification_" + safeStatusCode(status)
 		task.Error = "验证未得到明确结论"
 		r.state.Failed++
+	}
+	if r.state.VerificationDiagnostics == nil {
+		r.state.VerificationDiagnostics = make(map[string]int)
+	}
+	for _, attempt := range row.AttemptHistory {
+		if attempt.DiagnosticCode != "" {
+			r.state.VerificationDiagnostics[attempt.DiagnosticCode]++
+		}
 	}
 	r.state.Phase = "verifying_accounts"
 }
@@ -457,6 +466,7 @@ func (r *Run) finishQueuedVerification(ctx context.Context, runErr error) {
 	r.state.Failed = summary.Failed
 	r.state.Canceled = summary.Canceled
 	r.state.VerificationStatus = summary.VerificationStatus
+	r.state.VerificationDiagnostics = summary.VerificationDiagnostics
 	r.state.Active = 0
 	r.state.Requesting = 0
 	r.state.DeviceInUse = 0

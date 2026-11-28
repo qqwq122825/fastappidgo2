@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -122,7 +123,13 @@ func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
 		if attempt.AttemptMS < 0 || attempt.CheckMS != 0 {
 			t.Fatalf("timing[%d]=%+v", i, attempt)
 		}
+		if attempt.DiagnosticCode != "device_registration_failed" {
+			t.Fatalf("diagnostic[%d]=%+v", i, attempt)
+		}
 		sum += attempt.AttemptMS
+	}
+	if final.VerificationDiagnostics["device_registration_failed"] != 3 {
+		t.Fatalf("diagnostic aggregate=%+v", final.VerificationDiagnostics)
 	}
 	if task.TotalElapsedMS < sum {
 		t.Fatalf("total_ms=%d < attempt sum=%d", task.TotalElapsedMS, sum)
@@ -150,6 +157,40 @@ func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
 		t.Fatalf("final diagnostic mismatch: %+v vs %+v", records[0], task)
 	}
 	t.Logf("THREE_HISTORY relations=%v actions=%v decisions=%v total_ms=%d sum_attempt_ms=%d", wantRelations, []string{"reacquired", "reacquired", "reacquired"}, wantDecisions, task.TotalElapsedMS, sum)
+}
+
+func TestVerificationDiagnosticsAggregateAtOneHundredConcurrency(t *testing.T) {
+	provider := verificationAttemptProvider(t, "127.0.0.1", 1)
+	defer provider.Close()
+	root := t.TempDir()
+	s := New(Config{DeviceRoot: root, ProxySettingsPath: filepath.Join(root, "settings", "proxy.json")})
+	accounts := make([]string, 100)
+	for i := range accounts {
+		accounts[i] = fmt.Sprintf("diagnostic-%03d@example.test----%s", i, attemptPasswordCanary)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"mode": "account_verification", "proxy_api_url": provider.URL,
+		"accounts": accounts, "concurrency": 100, "max_attempts": 3,
+		"timeout_seconds": 5, "anisette_proxy": true, "device_max_uses": 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, s.Handler(), http.MethodPost, "/api/runs", string(payload))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create=%d body=%s", w.Code, w.Body.String())
+	}
+	var initial Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	final := awaitRun(t, s, initial.ID)
+	if final.Completed != 100 || final.Failed != 100 || final.VerificationDiagnostics["device_registration_failed"] != 300 {
+		t.Fatalf("completed=%d failed=%d diagnostics=%+v", final.Completed, final.Failed, final.VerificationDiagnostics)
+	}
+	data, _ := json.Marshal(final)
+	assertNoAttemptCanaries(t, "100-concurrency snapshot", data)
+	t.Logf("DIAGNOSTIC_100 completed=%d failed=%d device_registration_failed=%d", final.Completed, final.Failed, final.VerificationDiagnostics["device_registration_failed"])
 }
 
 func taskResultPath(s Snapshot) string { return s.ResultFile }

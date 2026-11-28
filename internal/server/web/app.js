@@ -418,8 +418,8 @@
     $('queued-count').textContent = `峰值 ${format(peakRequesting)} · 已取消 ${format(canceled)}`;
     const phaseLabels = {importing_accounts: '正在将账号流式写入数据库', prefetching: '正在分批获取代理', running: '正在经代理访问目标', fetching_proxies: '正在分批获取代理', registering_devices: '正在复用或注册设备', verifying_accounts: '正在验证账号', finished: '本次任务结束'};
     $('phase-label').textContent = phaseLabels[run.phase] || RUN_LABELS[run.status] || '正在执行';
-    $('proxy-count').textContent = verifying ? `IP池 空闲 ${format(run.proxy_idle)} · 使用中 ${format(run.proxy_in_use)} · 租约 ${format(run.proxy_leases)} · 补充中 ${format(run.proxy_fetching)} · 获取 ${format(run.proxy_fetches)} 次` : `代理池 ${format(run.proxy_count)} 个 · 获取 ${format(run.proxy_fetches)} 次`;
-    $('proxy-count').title = verifying ? '设备身份持久化保存在服务端配置目录，不随任务临时文件删除。' : `已获取 ${format(run.proxy_count)} 个代理；唯一端点 ${format(run.unique_proxy_endpoints)} 个（不等于独立出口 IP）`;
+    $('proxy-count').textContent = verifying ? `IP池 总记录 ${format(run.proxy_count)} · 唯一端点 ${format(run.unique_proxy_endpoints)} · 空闲 ${format(run.proxy_idle)} · 使用中 ${format(run.proxy_in_use)} · 租约 ${format(run.proxy_leases)} · 补充中 ${format(run.proxy_fetching)} · 获取 ${format(run.proxy_fetches)} 次` : `代理池 ${format(run.proxy_count)} 个 · 获取 ${format(run.proxy_fetches)} 次`;
+    $('proxy-count').title = verifying ? '唯一端点按代理主机和端口去重，不等于独立出口 IP；设备身份持久化保存在服务端配置目录。' : `已获取 ${format(run.proxy_count)} 个代理；唯一端点 ${format(run.unique_proxy_endpoints)} 个（不等于独立出口 IP）`;
     const percent = total ? Math.min(100, completed / total * 100) : 0;
     $('completion-percent').textContent = `${percent.toFixed(1)}% 已结束（含取消）`;
     $('progress').setAttribute('aria-valuenow', percent.toFixed(1));
@@ -431,7 +431,8 @@
     const start = new Date(run.started_at);
     const end = run.finished_at ? new Date(run.finished_at) : new Date();
     const elapsed = Number.isFinite(start.getTime()) && Number.isFinite(end.getTime()) ? Math.max(0, (end - start) / 1000) : 0;
-    $('run-summary').textContent = verifying ? `${run.status === 'running' ? '执行中' : RUN_LABELS[run.status] || '已更新'} · 已用时 ${elapsed.toFixed(1)} 秒 · 验证并发 ${format(run.concurrency)} · 排队 ${format(queued)} · 结论分布 ${Object.entries(run.verification_statuses || {}).map(([key, value]) => `${VERIFICATION_LABELS[key] || key} ${format(value)}`).join(' / ') || '等待结果'}` : `${run.status === 'running' ? '执行中' : RUN_LABELS[run.status] || '已更新'} · 已用时 ${elapsed.toFixed(1)} 秒 · 并发上限 ${format(run.concurrency)} · 排队 ${format(queued)} · 代理准备 ${format(run.prefetch_ms)} ms · 执行 ${format(run.execution_ms)} ms · 首波启动跨度 ${Number(run.start_spread_ms || 0).toFixed(2)} ms`;
+    const diagnostics = Object.entries(run.verification_diagnostics || {}).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5).map(([key, value]) => `${key} ${format(value)}`).join(' / ');
+    $('run-summary').textContent = verifying ? `${run.status === 'running' ? '执行中' : RUN_LABELS[run.status] || '已更新'} · 已用时 ${elapsed.toFixed(1)} 秒 · 验证并发 ${format(run.concurrency)} · 排队 ${format(queued)} · 结论分布 ${Object.entries(run.verification_statuses || {}).map(([key, value]) => `${VERIFICATION_LABELS[key] || key} ${format(value)}`).join(' / ') || '等待结果'}${diagnostics ? ` · 诊断埋点 ${diagnostics}` : ''}` : `${run.status === 'running' ? '执行中' : RUN_LABELS[run.status] || '已更新'} · 已用时 ${elapsed.toFixed(1)} 秒 · 并发上限 ${format(run.concurrency)} · 排队 ${format(queued)} · 代理准备 ${format(run.prefetch_ms)} ms · 执行 ${format(run.execution_ms)} ms · 首波启动跨度 ${Number(run.start_spread_ms || 0).toFixed(2)} ms`;
     $('run-id').textContent = `运行 ${run.id}${Number.isFinite(start.getTime()) ? ` · ${start.toLocaleString('zh-CN', {hour12: false})}` : ''}`;
     $('result-count').textContent = `${format(run.task_paged ? run.task_count : run.tasks.length)} 条`;
   }
@@ -478,7 +479,8 @@
     const protocol = [item?.kind || '未分类', item?.stage || '未标阶段'].join('/');
     const http = Number(item?.http_status) > 0 ? item.http_status : '无';
     const ec = item?.apple_ec === undefined || item?.apple_ec === null ? '无' : item.apple_ec;
-    return `尝试 ${format(item?.attempt || 0)}：${protocol} · 代理 ${action}，${relation} · ${decision} · 本轮 ${format(item?.attempt_ms || 0)} ms（协议 ${format(item?.check_ms || 0)} ms）· HTTP ${http} · Apple EC ${ec}`;
+    const diagnostic = item?.diagnostic_code || '无';
+    return `尝试 ${format(item?.attempt || 0)}：${protocol} · 诊断 ${diagnostic} · 代理 ${action}，${relation} · ${decision} · 本轮 ${format(item?.attempt_ms || 0)} ms（协议 ${format(item?.check_ms || 0)} ms）· HTTP ${http} · Apple EC ${ec}`;
   }
   function renderTasks() {
     const focusedDetailKey = document.activeElement?.closest?.('details[data-detail-key]')?.getAttribute('data-detail-key');

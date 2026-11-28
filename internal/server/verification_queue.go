@@ -40,6 +40,7 @@ type queuedVerificationResult struct {
 type verificationQueueSummary struct {
 	Total, Completed, Succeeded, Failed, Canceled, Active int
 	VerificationStatus                                    map[string]int
+	VerificationDiagnostics                               map[string]int
 }
 
 type verificationQueueJob struct {
@@ -130,6 +131,13 @@ func (q *verificationQueue) initialize() error {
 			verdict TEXT NOT NULL,
 			count INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY(job_id,verdict),
+			FOREIGN KEY(job_id) REFERENCES verification_jobs(id) ON DELETE CASCADE
+		) WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS verification_job_diagnostics (
+			job_id TEXT NOT NULL,
+			code TEXT NOT NULL,
+			count INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(job_id,code),
 			FOREIGN KEY(job_id) REFERENCES verification_jobs(id) ON DELETE CASCADE
 		) WITHOUT ROWID`,
 		`CREATE INDEX IF NOT EXISTS verification_tasks_pick ON verification_tasks(job_id,status,seq)`,
@@ -374,6 +382,7 @@ func (q *verificationQueue) completeBatch(ctx context.Context, jobID string, val
 	now := time.Now().Unix()
 	completed, succeeded, failed, canceled := 0, 0, 0, 0
 	verdicts := make(map[string]int)
+	diagnostics := make(map[string]int)
 	for _, value := range values {
 		status, code, message := queueTaskStatus(value.Row)
 		history, err := json.Marshal(value.Row.AttemptHistory)
@@ -408,6 +417,11 @@ func (q *verificationQueue) completeBatch(ctx context.Context, jobID string, val
 		if verdict != "" {
 			verdicts[verdict]++
 		}
+		for _, attempt := range value.Row.AttemptHistory {
+			if attempt.DiagnosticCode != "" {
+				diagnostics[attempt.DiagnosticCode]++
+			}
+		}
 	}
 	if completed > 0 {
 		if _, err := tx.ExecContext(ctx, `UPDATE verification_job_counts SET completed=completed+?,succeeded=succeeded+?,failed=failed+?,canceled=canceled+?,active=MAX(0,active-?) WHERE job_id=?`, completed, succeeded, failed, canceled, completed, jobID); err != nil {
@@ -415,6 +429,11 @@ func (q *verificationQueue) completeBatch(ctx context.Context, jobID string, val
 		}
 		for verdict, count := range verdicts {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO verification_job_verdicts(job_id,verdict,count) VALUES(?,?,?) ON CONFLICT(job_id,verdict) DO UPDATE SET count=count+excluded.count`, jobID, verdict, count); err != nil {
+				return err
+			}
+		}
+		for code, count := range diagnostics {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO verification_job_diagnostics(job_id,code,count) VALUES(?,?,?) ON CONFLICT(job_id,code) DO UPDATE SET count=count+excluded.count`, jobID, code, count); err != nil {
 				return err
 			}
 		}
@@ -467,7 +486,7 @@ func (q *verificationQueue) finishJob(id, status string, runErr error) error {
 }
 
 func (q *verificationQueue) summary(jobID string) (verificationQueueSummary, error) {
-	result := verificationQueueSummary{VerificationStatus: make(map[string]int)}
+	result := verificationQueueSummary{VerificationStatus: make(map[string]int), VerificationDiagnostics: make(map[string]int)}
 	if err := q.db.QueryRow(`SELECT j.total,c.completed,c.succeeded,c.failed,c.canceled,c.active FROM verification_jobs j JOIN verification_job_counts c ON c.job_id=j.id WHERE j.id=?`, jobID).Scan(&result.Total, &result.Completed, &result.Succeeded, &result.Failed, &result.Canceled, &result.Active); err != nil {
 		return result, err
 	}
@@ -484,7 +503,26 @@ func (q *verificationQueue) summary(jobID string) (verificationQueueSummary, err
 		}
 		result.VerificationStatus[verdict] = count
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return result, err
+	}
+	if err := rows.Close(); err != nil {
+		return result, err
+	}
+	diagnosticRows, err := q.db.Query(`SELECT code,count FROM verification_job_diagnostics WHERE job_id=?`, jobID)
+	if err != nil {
+		return result, err
+	}
+	defer diagnosticRows.Close()
+	for diagnosticRows.Next() {
+		var code string
+		var count int
+		if err := diagnosticRows.Scan(&code, &count); err != nil {
+			return result, err
+		}
+		result.VerificationDiagnostics[code] = count
+	}
+	return result, diagnosticRows.Err()
 }
 
 func queueFilterClause(filter, verdict string) (string, []any) {

@@ -20,7 +20,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	if cfg.Mock {
 		return mockCheck(email, password, started)
 	}
-	result := Result{Status: "error", Kind: "protocol", Stage: "init"}
+	result := Result{Status: "error", Kind: "protocol", Stage: "init", DiagnosticCode: "protocol_init"}
 	client, tr, err := newHTTPClient(endpoint, cfg.Timeout)
 	if err != nil {
 		result = classifyNetError("init", err)
@@ -31,6 +31,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	srp, err := newSRP(email, password)
 	if err != nil {
 		result.Detail = "SRP 初始化失败"
+		result.DiagnosticCode = "srp_init_failed"
 		result.Latency = time.Since(started)
 		return result
 	}
@@ -38,6 +39,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	if err != nil {
 		result.Kind = "anisette"
 		result.Detail = "设备元数据不完整或格式错误"
+		result.DiagnosticCode = "anisette_metadata_invalid"
 		result.Latency = time.Since(started)
 		return result
 	}
@@ -53,6 +55,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	response, status, ok := responseStatus(doc)
 	if !ok {
 		result.Detail = "GSA 返回格式无效"
+		result.DiagnosticCode = "gsa_init_response_invalid"
 		result.HTTP = httpCode
 		result.Latency = time.Since(started)
 		return result
@@ -64,6 +67,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 		result.Status = verdict
 		result.Detail = detail
 		result.Kind = kindFor(verdict)
+		result.DiagnosticCode = fmt.Sprintf("apple_ec_%d", ec)
 		if verdict == "wrong_password" {
 			result.Status = "error"
 			result.Kind = "protocol"
@@ -79,12 +83,14 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	challenge, ok5 := response["c"]
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		result.Detail = "GSA 挑战字段缺失"
+		result.DiagnosticCode = "gsa_challenge_missing"
 		result.Latency = time.Since(started)
 		return result
 	}
 	m1, err := srp.processChallenge(salt, bRaw, iterations, protocol)
 	if err != nil {
 		result.Detail = "SRP 挑战无效"
+		result.DiagnosticCode = "srp_challenge_invalid"
 		result.Latency = time.Since(started)
 		return result
 	}
@@ -101,6 +107,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	response, status, ok = responseStatus(doc)
 	if !ok {
 		result.Detail = "GSA 完成响应格式无效"
+		result.DiagnosticCode = "gsa_complete_response_invalid"
 		result.Latency = time.Since(started)
 		return result
 	}
@@ -110,6 +117,7 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 		result.Status = "error"
 		result.Kind = "protocol"
 		result.Detail = "认证未完成，无法确定密码是否错误"
+		result.DiagnosticCode = fmt.Sprintf("apple_ec_%d", ec)
 		result.Latency = time.Since(started)
 		return result
 	}
@@ -117,12 +125,14 @@ func Check(ctx context.Context, email, password string, endpoint *proxyfetch.End
 	result.Status = verdict
 	result.Kind = kindFor(verdict)
 	result.Detail = detail
+	result.DiagnosticCode = fmt.Sprintf("apple_ec_%d", ec)
 	if verdict == "valid" {
 		proof, ok := bytesAny(response["M2"])
 		if !ok || !srp.verifyM2(proof) {
 			result.Status = "error"
 			result.Kind = "protocol"
 			result.Detail = "缺少或无法验证 GSA 服务器证明"
+			result.DiagnosticCode = "gsa_server_proof_invalid"
 		} else {
 			result.PasswordVerified = true
 			if au := strings.TrimSpace(stringAny(status["au"])); au != "" {

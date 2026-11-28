@@ -9,9 +9,11 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"concurrentgo/internal/proxyfetch"
@@ -46,6 +48,7 @@ type Result struct {
 	Kind             string
 	Stage            string
 	Detail           string
+	DiagnosticCode   string
 	HTTP             int
 	AppleEC          *int
 	Latency          time.Duration
@@ -161,6 +164,7 @@ func newHTTPClient(endpoint *proxyfetch.Endpoint, timeout time.Duration) (*http.
 
 func classifyNetError(stage string, err error) Result {
 	kind := "network"
+	code := networkDiagnosticCode(err)
 	if errors.Is(err, context.Canceled) {
 		kind = "canceled"
 	}
@@ -171,5 +175,66 @@ func classifyNetError(stage string, err error) Result {
 	if strings.Contains(lower, "tls") || strings.Contains(lower, "certificate") {
 		kind = "tls"
 	}
-	return Result{Status: "error", Kind: kind, Stage: stage, Detail: "网络或协议阶段失败"}
+	if strings.HasPrefix(code, "tls_") {
+		kind = "tls"
+	}
+	return Result{Status: "error", Kind: kind, Stage: stage, Detail: "网络或协议阶段失败（诊断码：" + code + "）", DiagnosticCode: code}
+}
+
+// networkDiagnosticCode deliberately returns a bounded, credential-free code.
+// It never persists raw network errors, proxy addresses, usernames or passwords.
+func networkDiagnosticCode(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE):
+		return "fd_exhausted"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection_reset"
+	case errors.Is(err, syscall.EPIPE):
+		return "broken_pipe"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "network_unreachable"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected_eof"
+	case errors.Is(err, io.EOF):
+		return "eof"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_failure"
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	var certificateInvalid x509.CertificateInvalidError
+	var hostnameInvalid x509.HostnameError
+	if errors.As(err, &unknownAuthority) || errors.As(err, &certificateInvalid) || errors.As(err, &hostnameInvalid) {
+		return "tls_certificate"
+	}
+	var recordHeader tls.RecordHeaderError
+	if errors.As(err, &recordHeader) {
+		return "tls_protocol"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "authentication failed"), strings.Contains(lower, "username/password"):
+		return "proxy_auth"
+	case strings.Contains(lower, "socks"), strings.Contains(lower, "proxyconnect"):
+		return "proxy_connect"
+	case strings.Contains(lower, "no such host"), strings.Contains(lower, "server misbehaving"):
+		return "dns_failure"
+	case strings.Contains(lower, "tls"), strings.Contains(lower, "certificate"):
+		return "tls_failure"
+	case strings.Contains(lower, "timeout"):
+		return "timeout"
+	case strings.Contains(lower, "connection closed"), strings.Contains(lower, "closed network connection"):
+		return "connection_closed"
+	default:
+		return "network_other"
+	}
 }

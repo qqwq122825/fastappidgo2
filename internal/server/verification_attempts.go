@@ -10,17 +10,18 @@ import (
 // It deliberately excludes account passwords, proxy addresses/credentials,
 // device tokens, headers, response bodies, and raw error strings.
 type VerificationAttempt struct {
-	Attempt       int    `json:"attempt"`
-	Status        string `json:"status"`
-	Kind          string `json:"kind,omitempty"`
-	Stage         string `json:"stage,omitempty"`
-	HTTPStatus    int    `json:"http_status,omitempty"`
-	AppleEC       *int   `json:"apple_ec,omitempty"`
-	AttemptMS     int64  `json:"attempt_ms"`
-	CheckMS       int64  `json:"check_ms"`
-	ProxyAction   string `json:"proxy_action"`
-	ProxyRelation string `json:"proxy_relation"`
-	Decision      string `json:"decision"`
+	Attempt        int    `json:"attempt"`
+	Status         string `json:"status"`
+	Kind           string `json:"kind,omitempty"`
+	Stage          string `json:"stage,omitempty"`
+	HTTPStatus     int    `json:"http_status,omitempty"`
+	AppleEC        *int   `json:"apple_ec,omitempty"`
+	AttemptMS      int64  `json:"attempt_ms"`
+	CheckMS        int64  `json:"check_ms"`
+	ProxyAction    string `json:"proxy_action"`
+	ProxyRelation  string `json:"proxy_relation"`
+	Decision       string `json:"decision"`
+	DiagnosticCode string `json:"diagnostic_code,omitempty"`
 }
 
 func verificationReacquiresProxy(result verifier.Result) bool {
@@ -51,7 +52,8 @@ func makeVerificationAttempt(attempt int, started time.Time, result verifier.Res
 	return VerificationAttempt{
 		Attempt: attempt, Status: result.Status, Kind: result.Kind, Stage: result.Stage,
 		HTTPStatus: result.HTTP, AppleEC: result.AppleEC,
-		AttemptMS: time.Since(started).Milliseconds(), CheckMS: result.Latency.Milliseconds(),
+		DiagnosticCode: result.DiagnosticCode,
+		AttemptMS:      time.Since(started).Milliseconds(), CheckMS: result.Latency.Milliseconds(),
 		ProxyAction: proxyAction, ProxyRelation: proxyRelation, Decision: decision,
 	}
 }

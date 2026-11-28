@@ -38,7 +38,7 @@ type verificationProxyLease struct {
 	once   sync.Once
 }
 
-type verificationProxySnapshot struct{ Total, Idle, InUse, Leases, Fetching, Fetches, Expired int }
+type verificationProxySnapshot struct{ Total, Unique, Idle, InUse, Leases, Fetching, Fetches, Expired int }
 
 func newVerificationProxyPool(ctx context.Context, api string, initial, idleTarget, maxTotal int, ttl time.Duration, onFetch func(int)) (*verificationProxyPool, error) {
 	if initial < 1 {
@@ -254,8 +254,10 @@ func (p *verificationProxyPool) Snapshot() verificationProxySnapshot {
 	now := time.Now()
 	p.pruneLocked(now)
 	s := verificationProxySnapshot{Total: len(p.records), Fetching: p.fetching, Fetches: p.fetches, Expired: p.expired}
+	unique := make(map[string]struct{}, len(p.records))
 	for _, r := range p.records {
 		if now.Before(r.expires) {
+			unique[r.ep.SafeAddress()] = struct{}{}
 			if r.leases == 0 {
 				s.Idle++
 			} else {
@@ -264,5 +266,6 @@ func (p *verificationProxyPool) Snapshot() verificationProxySnapshot {
 			}
 		}
 	}
+	s.Unique = len(unique)
 	return s
 }

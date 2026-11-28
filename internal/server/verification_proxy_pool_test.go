@@ -61,3 +61,17 @@ func TestExpiredIdleProxyIsRemoved(t *testing.T) {
 		t.Fatalf("snapshot=%+v", got)
 	}
 }
+
+func TestVerificationProxySnapshotCountsDuplicateEndpoints(t *testing.T) {
+	p := poolWithIdle(0)
+	expires := time.Now().Add(time.Minute)
+	p.records = []*verificationProxyRecord{
+		{ep: proxyfetch.Endpoint{Host: "127.0.0.1", Port: 1080}, expires: expires},
+		{ep: proxyfetch.Endpoint{Host: "127.0.0.1", Port: 1080}, expires: expires},
+		{ep: proxyfetch.Endpoint{Host: "127.0.0.2", Port: 1080}, expires: expires},
+	}
+	snapshot := p.Snapshot()
+	if snapshot.Total != 3 || snapshot.Unique != 2 {
+		t.Fatalf("snapshot=%+v", snapshot)
+	}
+}

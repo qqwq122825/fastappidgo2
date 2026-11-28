@@ -49,8 +49,12 @@ func TestVerificationQueueTenThousandRowsArePagedAndRecoverable(t *testing.T) {
 	if err != nil || len(claimed) != 123 || claimed[0].Password != passwordCanary+"-00001" {
 		t.Fatalf("claim rows=%d first=%+v err=%v", len(claimed), claimed[0], err)
 	}
-	if err := q.completeBatch(context.Background(), "large-fixture", []queuedVerificationResult{{Seq: claimed[0].Seq, Row: verifierRow{Email: claimed[0].Email, Status: "valid", HTTP: 200, Attempts: 1}}}); err != nil {
+	if err := q.completeBatch(context.Background(), "large-fixture", []queuedVerificationResult{{Seq: claimed[0].Seq, Row: verifierRow{Email: claimed[0].Email, Status: "valid", HTTP: 200, Attempts: 1, AttemptHistory: []VerificationAttempt{{Attempt: 1, DiagnosticCode: "apple_ec_0"}}}}}); err != nil {
 		t.Fatal(err)
+	}
+	summary, err := q.summary("large-fixture")
+	if err != nil || summary.VerificationDiagnostics["apple_ec_0"] != 1 {
+		t.Fatalf("diagnostic summary=%+v err=%v", summary.VerificationDiagnostics, err)
 	}
 	var passwordBytes int
 	if err := q.db.QueryRow(`SELECT length(password) FROM verification_tasks WHERE job_id=? AND seq=1`, "large-fixture").Scan(&passwordBytes); err != nil || passwordBytes != 0 {
