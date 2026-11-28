@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const root = path.resolve(process.argv[2] || process.cwd());
-const PRIMARY = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
+const PRIMARY = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'timeout', 'valid', 'wrong_password']);
 const decode = text => String(text).replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
 
 function fixture() {
@@ -137,6 +137,23 @@ function mixed() {
     tasks: statuses.map((code, index) => ({id: index + 1, account: `fixture-${index + 1}`, status: index === 6 ? 'queued' : ['valid', 'needs_setup', 'future_status'].includes(code) ? 'succeeded' : 'failed', verification_status: code, detail: code, attempt: 1}))});
 }
 const scenarios = {
+  async 'standalone device pool submits target and bounded registration workers'() {
+    const f = fixture();
+    f.handler(async (url, options) => {
+      if (url === '/api/config') return {proxy_configured: true, proxy_saved: true, verifier_available: true};
+      if (url === '/api/devices') return {available: 4, idle: 4, registered: 4, in_use: 0, registering: 0, source: 'persistent_store'};
+      if (url === '/api/devices/build' && options.method === 'POST') return {available: 4, idle: 4, registered: 4, in_use: 0, registering: 3, source: 'device_build', build_status: 'running', target: 10, completed: 4, failed: 0, workers: 3};
+      throw new Error(`unexpected offline fixture request ${url}`);
+    });
+    await f.ui.loadConfig(); await f.settle();
+    f.get('device-pool-target').value = '10'; f.get('register-workers').value = '3';
+    await f.click('build-devices');
+    const posts = f.requests.filter(item => item.url === '/api/devices/build' && item.method === 'POST');
+    assert.equal(posts.length, 1); const payload = JSON.parse(posts[0].body);
+    assert.equal(payload.target, 10); assert.equal(payload.register_workers, 3); assert.equal(payload.anisette_proxy, false);
+    assert.match(f.get('device-clear-status').textContent, /4 \/ 10/);
+    assert.equal(f.get('build-devices').disabled, true); assert.ok(!f.requests.some(item => item.url === '/api/runs'));
+  },
   async 'account submit adapts requested 1000 concurrency to 555 accounts'() {
     const f = fixture();
     f.handler(async (url) => {

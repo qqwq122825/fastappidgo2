@@ -26,6 +26,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/settings/proxy", s.deleteProxySettings)
 	mux.HandleFunc("GET /api/devices", s.devices)
 	mux.HandleFunc("DELETE /api/devices", s.clearDevices)
+	mux.HandleFunc("POST /api/devices/build", s.startDeviceBuild)
 	mux.HandleFunc("POST /api/runs", s.create)
 	mux.HandleFunc("GET /api/runs/{id}", s.get)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancel)
@@ -55,6 +56,17 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var completedBuild *deviceBuildSnapshot
+	if build := s.deviceBuild; build != nil {
+		select {
+		case <-build.done:
+			value := build.snapshot()
+			completedBuild = &value
+		default:
+			respond(w, 200, build.snapshot())
+			return
+		}
+	}
 	for i := len(s.order) - 1; i >= 0; i-- {
 		if run := s.runs[s.order[i]]; run != nil {
 			select {
@@ -68,6 +80,11 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if completedBuild != nil {
+		s.deviceBuild = nil
+		respond(w, 200, *completedBuild)
+		return
 	}
 	v, err := verifier.Inspect(verifier.Config{Root: s.cfg.DeviceRoot, Origin: verifier.DefaultOrigin})
 	if err != nil {
@@ -83,6 +100,15 @@ func (s *Server) clearDevices(w http.ResponseWriter, r *http.Request) {
 	if s.stopping {
 		respond(w, 503, map[string]string{"error": "服务正在退出"})
 		return
+	}
+	if build := s.deviceBuild; build != nil {
+		select {
+		case <-build.done:
+			s.deviceBuild = nil
+		default:
+			respond(w, 409, map[string]string{"error": "设备池正在初始化，无法清空设备"})
+			return
+		}
 	}
 	for _, run := range s.runs {
 		select {
@@ -253,6 +279,16 @@ func (s *Server) createRun(w http.ResponseWriter, req Request, accountLabels []s
 		s.mu.Unlock()
 		respond(w, 503, map[string]string{"error": "服务正在退出"})
 		return
+	}
+	if build := s.deviceBuild; build != nil {
+		select {
+		case <-build.done:
+			s.deviceBuild = nil
+		default:
+			s.mu.Unlock()
+			respond(w, 409, map[string]string{"error": "设备池正在初始化，请等待完成后再启动任务"})
+			return
+		}
 	}
 	for _, run := range s.runs {
 		select {

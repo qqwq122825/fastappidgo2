@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const root = path.resolve(process.argv[2] || path.join(__dirname, '..'));
-const PRIMARY = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
+const PRIMARY = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'timeout', 'valid', 'wrong_password']);
 const decode = text => String(text).replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
 
 function fixture(options = {}) {

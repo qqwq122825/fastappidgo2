@@ -14,11 +14,11 @@
   };
   const VERIFICATION_LABELS = {
     valid: '有效', wrong_password: '密码错误', locked: '已锁定', security_lock: '安全锁定',
-    not_found: '账号不存在', need_2fa: '双重验证', need_mac: '需要真机', needs_setup: '需要设置',
+    not_found: '账号不存在', need_2fa: '双重验证', need_mac: '需要真机（旧状态）', needs_setup: '需要设置',
     verification_code: '验证码', security_repair: '安全修复', repair_unspecified: '待细分',
     timeout: '超时', error: '错误', web_error: 'Web 复核错误',
   };
-  const PRIMARY_VERDICTS = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'need_mac', 'timeout', 'valid', 'wrong_password']);
+  const PRIMARY_VERDICTS = new Set(['locked', 'security_lock', 'need_2fa', 'verification_code', 'not_found', 'timeout', 'valid', 'wrong_password']);
   const DEBUG_STATUSES = new Set(['running', 'completed', 'canceled']);
   const DEBUG_VERDICTS = new Set(Object.keys(VERIFICATION_LABELS));
   const RUN_LABELS = {running: '进行中', completed: '已完成', canceled: '已取消'};
@@ -49,6 +49,7 @@
   let lastDebugSignature = '';
   let deviceInventoryBusy = false;
   let deviceClearing = false;
+  let deviceBuilding = false;
   let deviceInventoryRevision = 0;
   let otherExpanded = false;
   let proxySaving = false;
@@ -225,7 +226,15 @@
       $(`config-device-${id}`).textContent = text;
       $(`device-${id}`).textContent = text;
     });
-    $('config-device-source').textContent = source === 'active_run' ? '当前任务实时状态' : '本地持久化设备';
+    const wasBuilding = deviceBuilding;
+    deviceBuilding = source === 'device_build' && value.build_status === 'running';
+    $('config-device-source').textContent = source === 'active_run' ? '当前任务实时状态' : deviceBuilding ? `正在初始化 ${format(value.completed)} / ${format(value.target)}` : '本地持久化设备';
+    if (source === 'device_build') {
+      const status = $('device-clear-status');
+      status.className = `device-clear-status ${value.build_status === 'completed' ? 'success' : value.build_status === 'failed' ? 'error' : ''}`.trim();
+      status.textContent = value.build_status === 'running' ? `正在按 ${format(value.workers)} 路并发补足设备：${format(value.completed)} / ${format(value.target)}，失败 ${format(value.failed)}。` : `${value.message || '设备池任务结束'}：已注册 ${format(value.registered)} / ${format(value.target)}。`;
+    }
+    if (wasBuilding !== deviceBuilding) setFormState();
   }
   async function refreshDeviceInventory() {
     if (deviceInventoryBusy || deviceClearing || document.hidden || !verificationMode() || runningVerification()) return;
@@ -284,7 +293,7 @@
   }
   function setFormState() {
     const running = currentRun && currentRun.status === 'running';
-    const busy = Boolean(running || submitting || proxySaving || deviceClearing);
+    const busy = Boolean(running || submitting || proxySaving || deviceClearing || deviceBuilding);
     const verifying = verificationMode();
     document.querySelectorAll('.proxy-only').forEach((element) => { element.hidden = verifying; });
     document.querySelectorAll('.verification-only').forEach((element) => { element.hidden = !verifying; });
@@ -306,6 +315,9 @@
     $('forget-proxy').disabled = busy;
     $('clear-devices').disabled = busy || !verifying;
     $('clear-devices').textContent = deviceClearing ? '正在清空…' : '清空设备';
+    $('device-pool-target').disabled = busy || !verifying;
+    $('build-devices').disabled = busy || !verifying;
+    $('build-devices').textContent = deviceBuilding ? '正在初始化…' : '初始化设备池';
     $('accounts-input').required = verifying;
     $('toggle-secret').disabled = busy;
     $('start-button').disabled = busy;
@@ -377,7 +389,6 @@
     $('verdict-locked').textContent = format(verdict('locked', 'security_lock'));
     $('verdict-2fa').textContent = format(verdict('need_2fa', 'verification_code'));
     $('verdict-missing').textContent = format(verdict('not_found'));
-    $('verdict-mac').textContent = format(verdict('need_mac'));
     $('verdict-timeout').textContent = format(verdict('timeout'));
     $('verdict-other').textContent = format(Object.entries(verdicts).reduce((sum, [key, value]) => sum + (isOtherVerdict(key) ? count(value) : 0), 0));
     renderOtherDetails();
@@ -563,7 +574,7 @@
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (proxySaving || submitting || (currentRun && currentRun.status === 'running')) return;
+    if (proxySaving || submitting || deviceBuilding || (currentRun && currentRun.status === 'running')) return;
     if (!form.reportValidity()) return;
     const proxySource = $('proxy-url').value.trim();
     if (!proxySource && !serverConfigured) { showError('请填写代理 API URL 或 SOCKS5 地址。'); $('proxy-url').focus(); return; }
@@ -635,7 +646,7 @@
     } finally { proxySaving = false; setFormState(); }
   }
   async function clearDevices() {
-    if (!verificationMode() || deviceClearing || submitting || proxySaving || (currentRun && currentRun.status === 'running')) return;
+    if (!verificationMode() || deviceClearing || deviceBuilding || submitting || proxySaving || (currentRun && currentRun.status === 'running')) return;
     if (!window.confirm('确定清空全部持久化设备？下次账号验证将重新注册设备。')) return;
     deviceClearing = true;
     deviceInventoryRevision++;
@@ -656,10 +667,36 @@
       setFormState();
     }
   }
+  async function buildDevices() {
+    if (!verificationMode() || deviceBuilding || deviceClearing || submitting || proxySaving || (currentRun && currentRun.status === 'running')) return;
+    const target = Number($('device-pool-target').value);
+    const requestedWorkers = Number($('register-workers').value);
+    if (!Number.isInteger(target) || target < 1 || target > 10000000) { showError('设备池数量必须是 1..10000000 的整数。'); $('device-pool-target').focus(); return; }
+    if (!Number.isInteger(requestedWorkers) || requestedWorkers < 0 || requestedWorkers > Math.min(target, 4000)) { showError('设备注册并发必须为 0..min(设备池数量, 4000)；0 默认最多使用 100 路。'); $('register-workers').focus(); return; }
+    const proxySource = $('proxy-url').value.trim();
+    if ($('anisette-proxy').checked && !proxySource && !serverConfigured) { showError('设备注册走代理时，请先填写或保存代理来源。'); $('proxy-url').focus(); return; }
+    deviceBuilding = true;
+    deviceInventoryRevision++;
+    $('device-clear-status').className = 'device-clear-status';
+    $('device-clear-status').textContent = '正在创建设备池初始化任务…';
+    showError('');
+    setFormState();
+    try {
+      const value = await request('/api/devices/build', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({target, register_workers: requestedWorkers, proxy_api_url: proxySource, timeout_seconds: Number($('timeout').value), max_attempts: Number($('attempts').value), proxy_ttl_seconds: Number($('proxy-ttl').value), anisette_proxy: $('anisette-proxy').checked})});
+      renderDeviceStats(value, value.source);
+    } catch (error) {
+      deviceBuilding = false;
+      $('device-clear-status').className = 'device-clear-status error';
+      $('device-clear-status').textContent = `初始化失败：${redact(error.message)}`;
+    } finally {
+      setFormState();
+    }
+  }
   $('proxy-url').addEventListener('input', setFormState);
   $('save-proxy').addEventListener('click', () => updateSavedProxy(false));
   $('forget-proxy').addEventListener('click', () => updateSavedProxy(true));
   $('clear-devices').addEventListener('click', clearDevices);
+  $('build-devices').addEventListener('click', buildDevices);
   $('verdict-other-button').addEventListener('click', () => { otherExpanded = !otherExpanded; renderOtherDetails(); });
   $('filter-other').addEventListener('click', () => { $('other-detail-filter').value = 'all'; filterOtherResults(); });
   $('other-detail-filter').addEventListener('change', filterOtherResults);
@@ -779,5 +816,5 @@
   }
   renderTasks();
   void loadConfig();
-  setInterval(() => { void refreshDeviceInventory(); }, 3000);
+  setInterval(() => { void refreshDeviceInventory(); }, 1000);
 })();

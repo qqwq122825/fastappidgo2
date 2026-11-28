@@ -80,6 +80,7 @@ func (r *Run) executeVerification(ctx context.Context, req Request) {
 		r.finishVerification(ctx, fmt.Errorf("create device pool: %w", err))
 		return
 	}
+	defer pool.Close()
 	r.mu.Lock()
 	runID := r.state.ID
 	r.mu.Unlock()

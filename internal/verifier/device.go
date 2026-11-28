@@ -48,9 +48,12 @@ type device struct {
 type Pool struct {
 	cfg                     Config
 	key, base               string
+	store                   *deviceStore
 	mu                      sync.Mutex
 	notify                  chan struct{}
 	devices                 []*device
+	registered, idle, inUse int
+	registering             int
 	registerErrors, retired int
 }
 type Lease struct {
@@ -70,59 +73,45 @@ func NewPool(cfg Config) (*Pool, error) {
 	_ = os.Chmod(cfg.Root, 0700)
 	_ = os.Chmod(filepath.Dir(base), 0700)
 	_ = os.Chmod(base, 0700)
-	p := &Pool{cfg: cfg, key: key, base: base, notify: make(chan struct{})}
-	for slot := 1; slot <= cfg.Capacity; slot++ {
-		st, uses, ok := p.load(slot)
-		if ok && st.ADIPB != nil {
-			if cfg.MaxUses > 0 && uses >= cfg.MaxUses {
-				p.retired++
-				_ = os.Remove(p.path(slot))
-				continue
-			}
-			p.devices = append(p.devices, &device{slot: slot, uses: uses, state: st})
-		}
+	store, err := openDeviceStore(cfg)
+	if err != nil {
+		return nil, err
 	}
+	if err := store.recoverLeases(); err != nil {
+		store.close()
+		return nil, err
+	}
+	p := &Pool{cfg: cfg, key: key, base: base, store: store, notify: make(chan struct{})}
+	if p.retired, err = store.retireExhausted(cfg.MaxUses); err != nil {
+		store.close()
+		return nil, err
+	}
+	snapshot, err := store.snapshot(cfg.MaxUses)
+	if err != nil {
+		store.close()
+		return nil, err
+	}
+	p.registered, p.idle, p.inUse, p.registering = snapshot.Registered, snapshot.Idle, snapshot.InUse, snapshot.Registering
 	return p, nil
+}
+
+func (p *Pool) Close() error {
+	if p == nil || p.store == nil {
+		return nil
+	}
+	return p.store.close()
 }
 
 // Inspect reads the persisted device inventory without registering, leasing or
 // contacting the Anisette service. Persisted devices are idle when no active
 // in-process pool owns them.
 func Inspect(cfg Config) (Snapshot, error) {
-	cfg, key, base, err := deviceStorage(cfg)
+	store, err := openDeviceStore(cfg)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	entries, err := os.ReadDir(base)
-	if errors.Is(err, os.ErrNotExist) {
-		return Snapshot{}, nil
-	}
-	if err != nil {
-		return Snapshot{}, err
-	}
-	p := &Pool{cfg: cfg, key: key, base: base}
-	s := Snapshot{}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		slot, err := strconv.Atoi(entry.Name())
-		if err != nil || slot < 1 {
-			continue
-		}
-		st, uses, ok := p.load(slot)
-		if !ok || st.ADIPB == nil {
-			continue
-		}
-		if cfg.MaxUses > 0 && uses >= cfg.MaxUses {
-			s.Retired++
-			continue
-		}
-		s.Registered++
-		s.Available++
-		s.Idle++
-	}
-	return s, nil
+	defer store.close()
+	return store.snapshot(cfg.MaxUses)
 }
 
 func deviceStorage(cfg Config) (Config, string, string, error) {
@@ -148,55 +137,40 @@ func deviceStorage(cfg Config) (Config, string, string, error) {
 // origin. It deliberately preserves result JSONL files and other origin keys.
 // The caller must ensure that no in-process Pool is active for this root.
 func ClearPersistentDevices(cfg Config) (Snapshot, error) {
-	cfg, key, _, err := deviceStorage(cfg)
+	store, err := openDeviceStore(cfg)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	root, err := os.OpenRoot(cfg.Root)
-	if errors.Is(err, os.ErrNotExist) {
-		return Snapshot{}, nil
-	}
+	defer store.close()
+	before, err := store.snapshot(cfg.MaxUses)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	defer root.Close()
-	relativeBase := filepath.Join(key, "devices")
-	for _, path := range []string{key, relativeBase} {
-		info, statErr := root.Lstat(path)
-		if errors.Is(statErr, os.ErrNotExist) {
-			return Snapshot{}, nil
-		}
-		if statErr != nil {
-			return Snapshot{}, statErr
-		}
+	if _, err := store.clear(); err != nil {
+		return Snapshot{}, err
+	}
+	// Legacy JSON files were imported once. Remove only the validated device
+	// directory so a later clear cannot resurrect them.
+	legacy := filepath.Join(store.root, store.key, "devices")
+	if info, statErr := os.Lstat(legacy); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return Snapshot{}, errors.New("unsafe device storage path")
 		}
-	}
-	before, err := Inspect(cfg)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	baseDirectory, err := root.Open(relativeBase)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	entries, err := baseDirectory.ReadDir(-1)
-	closeErr := baseDirectory.Close()
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if closeErr != nil {
-		return Snapshot{}, closeErr
-	}
-	for _, entry := range entries {
-		slot, parseErr := strconv.Atoi(entry.Name())
-		if parseErr != nil || slot < 1 || !entry.IsDir() {
-			continue
-		}
-		if err := root.RemoveAll(filepath.Join(relativeBase, entry.Name())); err != nil {
+		entries, err := os.ReadDir(legacy)
+		if err != nil {
 			return Snapshot{}, err
 		}
+		for _, entry := range entries {
+			slot, parseErr := strconv.Atoi(entry.Name())
+			if parseErr != nil || slot < 1 || !entry.IsDir() {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(legacy, entry.Name())); err != nil {
+				return Snapshot{}, err
+			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Snapshot{}, statErr
 	}
 	return before, nil
 }
@@ -262,6 +236,14 @@ func (p *Pool) Snapshot() Snapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := Snapshot{Retired: p.retired, RegisterErrors: p.registerErrors}
+	if p.store != nil {
+		s.Registered = p.registered
+		s.Available = p.registered
+		s.Idle = p.idle
+		s.InUse = p.inUse
+		s.Registering = p.registering
+		return s
+	}
 	for _, d := range p.devices {
 		if d.state.ADIPB != nil && !d.retired {
 			s.Registered++
@@ -286,49 +268,22 @@ func (p *Pool) signalLocked() {
 func (p *Pool) Acquire(ctx context.Context, providerProxy *proxyfetch.Endpoint) (*Lease, error) {
 	for {
 		p.mu.Lock()
-		for _, d := range p.devices {
-			if !d.inUse && !d.retired && !d.registering && d.state.ADIPB != nil {
-				d.inUse = true
-				p.mu.Unlock()
-				return &Lease{pool: p, dev: d}, nil
-			}
-		}
-		if len(p.devices) < p.cfg.Capacity {
-			slot := 1
-			used := map[int]bool{}
-			for _, d := range p.devices {
-				used[d.slot] = true
-			}
-			for used[slot] {
-				slot++
-			}
-			id := make([]byte, 16)
-			if _, e := rand.Read(id); e != nil {
-				p.mu.Unlock()
-				return nil, e
-			}
-			d := &device{slot: slot, inUse: true, registering: true, state: deviceState{Identifier: base64.StdEncoding.EncodeToString(id)}}
-			p.devices = append(p.devices, d)
+		state, slot, uses, ok, err := p.store.claimIdle(ctx, p.cfg.MaxUses)
+		if err != nil {
 			p.mu.Unlock()
-			e := p.provision(ctx, d, providerProxy)
-			p.mu.Lock()
-			d.registering = false
-			if e != nil {
-				d.inUse = false
-				p.registerErrors++
-				for i, x := range p.devices {
-					if x == d {
-						p.devices = append(p.devices[:i], p.devices[i+1:]...)
-						break
-					}
-				}
-				p.signalLocked()
-				p.mu.Unlock()
-				return nil, e
-			}
-			p.signalLocked()
+			return nil, err
+		}
+		if ok {
+			p.idle--
+			p.inUse++
+			d := &device{slot: slot, uses: uses, inUse: true, state: state}
 			p.mu.Unlock()
 			return &Lease{pool: p, dev: d}, nil
+		}
+		if p.registered+p.registering < p.cfg.Capacity {
+			p.registering++
+			p.mu.Unlock()
+			return p.registerReserved(ctx, providerProxy)
 		}
 		wait := p.notify
 		p.mu.Unlock()
@@ -339,6 +294,57 @@ func (p *Pool) Acquire(ctx context.Context, providerProxy *proxyfetch.Endpoint) 
 		}
 	}
 }
+
+// Register creates one new persistent device without borrowing an existing
+// idle identity. Standalone pool initialization uses it to fill only the gap.
+func (p *Pool) Register(ctx context.Context, providerProxy *proxyfetch.Endpoint) (*Lease, error) {
+	p.mu.Lock()
+	if p.registered+p.registering >= p.cfg.Capacity {
+		p.mu.Unlock()
+		return nil, errDeviceCapacity
+	}
+	p.registering++
+	p.mu.Unlock()
+	return p.registerReserved(ctx, providerProxy)
+}
+
+func (p *Pool) registerReserved(ctx context.Context, providerProxy *proxyfetch.Endpoint) (*Lease, error) {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		p.registrationFailed(0)
+		return nil, err
+	}
+	p.mu.Lock()
+	slot, err := p.store.reserveRegistration(ctx, p.cfg.Capacity, id)
+	p.mu.Unlock()
+	if err != nil {
+		p.registrationFailed(0)
+		return nil, err
+	}
+	d := &device{slot: slot, inUse: true, registering: true, state: deviceState{Identifier: base64.StdEncoding.EncodeToString(id)}}
+	if err := p.provision(ctx, d, providerProxy); err != nil {
+		_ = p.store.failRegistration(slot)
+		p.registrationFailed(slot)
+		return nil, err
+	}
+	p.mu.Lock()
+	d.registering = false
+	p.registering--
+	p.registered++
+	p.inUse++
+	p.signalLocked()
+	p.mu.Unlock()
+	return &Lease{pool: p, dev: d}, nil
+}
+
+func (p *Pool) registrationFailed(_ int) {
+	p.mu.Lock()
+	p.registering--
+	p.registerErrors++
+	p.signalLocked()
+	p.mu.Unlock()
+}
+
 func (l *Lease) Slot() int  { return l.dev.slot }
 func (l *Lease) Uses() int  { return l.dev.uses }
 func (l *Lease) Limit() int { return l.pool.cfg.MaxUses }
@@ -346,10 +352,11 @@ func (l *Lease) Complete() bool {
 	l.pool.mu.Lock()
 	defer l.pool.mu.Unlock()
 	l.dev.uses++
-	_ = l.pool.save(l.dev.slot, l.dev.uses, l.dev.state)
-	if l.pool.cfg.MaxUses > 0 && l.dev.uses >= l.pool.cfg.MaxUses {
+	retired, _ := l.pool.store.completeUse(l.dev.slot, l.dev.uses, l.pool.cfg.MaxUses, l.dev.state)
+	if retired {
 		l.dev.retired = true
 		l.pool.retired++
+		l.pool.registered--
 		return true
 	}
 	return false
@@ -362,14 +369,12 @@ func (l *Lease) Close() {
 	if !l.released {
 		l.released = true
 		l.dev.inUse = false
+		l.pool.inUse--
 		if l.dev.retired {
-			for i, d := range l.pool.devices {
-				if d == l.dev {
-					l.pool.devices = append(l.pool.devices[:i], l.pool.devices[i+1:]...)
-					break
-				}
-			}
-			_ = os.Remove(l.pool.path(l.dev.slot))
+			// Complete removed the exhausted row transactionally.
+		} else {
+			_ = l.pool.store.release(l.dev.slot)
+			l.pool.idle++
 		}
 		l.pool.signalLocked()
 	}
@@ -519,8 +524,7 @@ func (p *Pool) applePlist(ctx context.Context, c *http.Client, u string, st devi
 func (p *Pool) provision(ctx context.Context, d *device, ep *proxyfetch.Endpoint) error {
 	if p.cfg.Mock {
 		v := base64.StdEncoding.EncodeToString([]byte("pure-go-mock-adi"))
-		d.state.ADIPB = &v
-		return p.save(d.slot, d.uses, d.state)
+		return p.persistProvisioned(d, v)
 	}
 	client, tr, e := p.client(ctx, ep)
 	if e != nil {
@@ -599,8 +603,7 @@ func (p *Pool) provision(ctx context.Context, d *device, ep *proxyfetch.Endpoint
 			if !ok || e != nil || len(raw) == 0 {
 				return &Error{Stage: "invalid_state"}
 			}
-			d.state.ADIPB = &adi
-			return p.save(d.slot, d.uses, d.state)
+			return p.persistProvisioned(d, adi)
 		default:
 			return &Error{Stage: "provisioning_message"}
 		}
@@ -611,6 +614,21 @@ func (p *Pool) provision(ctx context.Context, d *device, ep *proxyfetch.Endpoint
 	}
 	return &Error{Stage: "provisioning_incomplete"}
 }
+
+func (p *Pool) persistProvisioned(d *device, adi string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d.state.ADIPB = &adi
+	if p.store == nil {
+		return p.save(d.slot, d.uses, d.state)
+	}
+	raw, err := base64.StdEncoding.DecodeString(adi)
+	if err != nil {
+		return err
+	}
+	return p.store.finishRegistration(context.Background(), d.slot, raw)
+}
+
 func (p *Pool) identity(ctx context.Context, d *device, ep *proxyfetch.Endpoint) (Identity, error) {
 	if p.cfg.Mock {
 		id, _ := base64.StdEncoding.DecodeString(d.state.Identifier)

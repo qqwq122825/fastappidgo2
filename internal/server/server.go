@@ -18,6 +18,7 @@ type Server struct {
 	mu                 sync.Mutex
 	runs               map[string]*Run
 	order              []string
+	deviceBuild        *deviceBuild
 	stopping           bool
 }
 
@@ -41,10 +42,21 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		r.cancel()
 		runs = append(runs, r)
 	}
+	build := s.deviceBuild
+	if build != nil {
+		build.cancel()
+	}
 	s.mu.Unlock()
 	for _, r := range runs {
 		select {
 		case <-r.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if build != nil {
+		select {
+		case <-build.done:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
