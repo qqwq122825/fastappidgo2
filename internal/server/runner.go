@@ -13,6 +13,10 @@ import (
 )
 
 func (r *Run) execute(ctx context.Context, req Request) {
+	if req.Mode == AccountVerificationMode {
+		r.executeVerification(ctx, req)
+		return
+	}
 	defer close(r.done)
 	defer r.cancel()
 	// Sampling is process-wide CPU, not a fabricated per-goroutine value.

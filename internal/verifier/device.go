@@ -1,0 +1,655 @@
+package verifier
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"concurrentgo/internal/proxyfetch"
+	"github.com/coder/websocket"
+	"howett.net/plist"
+)
+
+type Snapshot struct{ Available, Idle, Registered, InUse, Registering, Retired, RegisterErrors int }
+type stateEnvelope struct {
+	Schema int         `json:"schema"`
+	Origin string      `json:"origin"`
+	Uses   int         `json:"uses,omitempty"`
+	State  deviceState `json:"state"`
+}
+type deviceState struct {
+	Identifier string  `json:"identifier"`
+	ADIPB      *string `json:"adi_pb"`
+}
+type device struct {
+	slot, uses                  int
+	inUse, registering, retired bool
+	state                       deviceState
+	identity                    Identity
+	headerUses                  int
+	headerExpiry                time.Time
+	headerLoading               bool
+}
+type Pool struct {
+	cfg                     Config
+	key, base               string
+	mu                      sync.Mutex
+	notify                  chan struct{}
+	devices                 []*device
+	registerErrors, retired int
+}
+type Lease struct {
+	pool     *Pool
+	dev      *device
+	released bool
+}
+
+func NewPool(cfg Config) (*Pool, error) {
+	cfg, key, base, err := deviceStorage(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.MkdirAll(base, 0700); err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(cfg.Root, 0700)
+	_ = os.Chmod(filepath.Dir(base), 0700)
+	_ = os.Chmod(base, 0700)
+	p := &Pool{cfg: cfg, key: key, base: base, notify: make(chan struct{})}
+	for slot := 1; slot <= cfg.Capacity; slot++ {
+		st, uses, ok := p.load(slot)
+		if ok && st.ADIPB != nil {
+			if cfg.MaxUses > 0 && uses >= cfg.MaxUses {
+				p.retired++
+				_ = os.Remove(p.path(slot))
+				continue
+			}
+			p.devices = append(p.devices, &device{slot: slot, uses: uses, state: st})
+		}
+	}
+	return p, nil
+}
+
+// Inspect reads the persisted device inventory without registering, leasing or
+// contacting the Anisette service. Persisted devices are idle when no active
+// in-process pool owns them.
+func Inspect(cfg Config) (Snapshot, error) {
+	cfg, key, base, err := deviceStorage(cfg)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	entries, err := os.ReadDir(base)
+	if errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, nil
+	}
+	if err != nil {
+		return Snapshot{}, err
+	}
+	p := &Pool{cfg: cfg, key: key, base: base}
+	s := Snapshot{}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		slot, err := strconv.Atoi(entry.Name())
+		if err != nil || slot < 1 {
+			continue
+		}
+		st, uses, ok := p.load(slot)
+		if !ok || st.ADIPB == nil {
+			continue
+		}
+		if cfg.MaxUses > 0 && uses >= cfg.MaxUses {
+			s.Retired++
+			continue
+		}
+		s.Registered++
+		s.Available++
+		s.Idle++
+	}
+	return s, nil
+}
+
+func deviceStorage(cfg Config) (Config, string, string, error) {
+	cfg = normalizedConfig(cfg)
+	if cfg.Root == "" {
+		return Config{}, "", "", errors.New("device root is required")
+	}
+	root, err := filepath.Abs(cfg.Root)
+	if err != nil {
+		return Config{}, "", "", err
+	}
+	cfg.Root = filepath.Clean(root)
+	u, err := url.Parse(cfg.Origin)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
+		return Config{}, "", "", errors.New("invalid anisette origin")
+	}
+	keySum := sha256.Sum256([]byte(strings.TrimRight(cfg.Origin, "/")))
+	key := hex.EncodeToString(keySum[:])[:24]
+	return cfg, key, filepath.Join(cfg.Root, key, "devices"), nil
+}
+
+// ClearPersistentDevices removes only persisted device slots for one Anisette
+// origin. It deliberately preserves result JSONL files and other origin keys.
+// The caller must ensure that no in-process Pool is active for this root.
+func ClearPersistentDevices(cfg Config) (Snapshot, error) {
+	cfg, key, _, err := deviceStorage(cfg)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	root, err := os.OpenRoot(cfg.Root)
+	if errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, nil
+	}
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer root.Close()
+	relativeBase := filepath.Join(key, "devices")
+	for _, path := range []string{key, relativeBase} {
+		info, statErr := root.Lstat(path)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return Snapshot{}, nil
+		}
+		if statErr != nil {
+			return Snapshot{}, statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return Snapshot{}, errors.New("unsafe device storage path")
+		}
+	}
+	before, err := Inspect(cfg)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	baseDirectory, err := root.Open(relativeBase)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	entries, err := baseDirectory.ReadDir(-1)
+	closeErr := baseDirectory.Close()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if closeErr != nil {
+		return Snapshot{}, closeErr
+	}
+	for _, entry := range entries {
+		slot, parseErr := strconv.Atoi(entry.Name())
+		if parseErr != nil || slot < 1 || !entry.IsDir() {
+			continue
+		}
+		if err := root.RemoveAll(filepath.Join(relativeBase, entry.Name())); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	return before, nil
+}
+func (p *Pool) path(slot int) string {
+	return filepath.Join(p.base, fmt.Sprintf("%02d", slot), p.key+".json")
+}
+func (p *Pool) load(slot int) (deviceState, int, bool) {
+	b, e := os.ReadFile(p.path(slot))
+	if e != nil {
+		return deviceState{}, 0, false
+	}
+	var env stateEnvelope
+	if json.Unmarshal(b, &env) != nil || env.Schema != 2 || env.Origin != strings.TrimRight(p.cfg.Origin, "/") {
+		return deviceState{}, 0, false
+	}
+	id, e := base64.StdEncoding.DecodeString(env.State.Identifier)
+	if e != nil || len(id) != 16 {
+		return deviceState{}, 0, false
+	}
+	if env.State.ADIPB != nil {
+		v, e := base64.StdEncoding.DecodeString(*env.State.ADIPB)
+		if e != nil || len(v) == 0 {
+			return deviceState{}, 0, false
+		}
+	}
+	return env.State, max(0, env.Uses), true
+}
+func (p *Pool) save(slot, uses int, st deviceState) error {
+	dir := filepath.Dir(p.path(slot))
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	_ = os.Chmod(dir, 0700)
+	b, e := json.Marshal(stateEnvelope{Schema: 2, Origin: strings.TrimRight(p.cfg.Origin, "/"), Uses: uses, State: st})
+	if e != nil {
+		return e
+	}
+	tmp, e := os.CreateTemp(dir, ".anisette-*.tmp")
+	if e != nil {
+		return e
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if e = tmp.Chmod(0600); e == nil {
+		_, e = tmp.Write(b)
+	}
+	if e == nil {
+		e = tmp.Sync()
+	}
+	ce := tmp.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil {
+		return e
+	}
+	if e = os.Rename(name, p.path(slot)); e != nil {
+		return e
+	}
+	return os.Chmod(p.path(slot), 0600)
+}
+func (p *Pool) Snapshot() Snapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := Snapshot{Retired: p.retired, RegisterErrors: p.registerErrors}
+	for _, d := range p.devices {
+		if d.state.ADIPB != nil && !d.retired {
+			s.Registered++
+			s.Available++
+			if !d.inUse {
+				s.Idle++
+			}
+		}
+		if d.inUse && d.state.ADIPB != nil {
+			s.InUse++
+		}
+		if d.registering {
+			s.Registering++
+		}
+	}
+	return s
+}
+func (p *Pool) signalLocked() {
+	close(p.notify)
+	p.notify = make(chan struct{})
+}
+func (p *Pool) Acquire(ctx context.Context, providerProxy *proxyfetch.Endpoint) (*Lease, error) {
+	for {
+		p.mu.Lock()
+		for _, d := range p.devices {
+			if !d.inUse && !d.retired && !d.registering && d.state.ADIPB != nil {
+				d.inUse = true
+				p.mu.Unlock()
+				return &Lease{pool: p, dev: d}, nil
+			}
+		}
+		if len(p.devices) < p.cfg.Capacity {
+			slot := 1
+			used := map[int]bool{}
+			for _, d := range p.devices {
+				used[d.slot] = true
+			}
+			for used[slot] {
+				slot++
+			}
+			id := make([]byte, 16)
+			if _, e := rand.Read(id); e != nil {
+				p.mu.Unlock()
+				return nil, e
+			}
+			d := &device{slot: slot, inUse: true, registering: true, state: deviceState{Identifier: base64.StdEncoding.EncodeToString(id)}}
+			p.devices = append(p.devices, d)
+			p.mu.Unlock()
+			e := p.provision(ctx, d, providerProxy)
+			p.mu.Lock()
+			d.registering = false
+			if e != nil {
+				d.inUse = false
+				p.registerErrors++
+				for i, x := range p.devices {
+					if x == d {
+						p.devices = append(p.devices[:i], p.devices[i+1:]...)
+						break
+					}
+				}
+				p.signalLocked()
+				p.mu.Unlock()
+				return nil, e
+			}
+			p.signalLocked()
+			p.mu.Unlock()
+			return &Lease{pool: p, dev: d}, nil
+		}
+		wait := p.notify
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wait:
+		}
+	}
+}
+func (l *Lease) Slot() int  { return l.dev.slot }
+func (l *Lease) Uses() int  { return l.dev.uses }
+func (l *Lease) Limit() int { return l.pool.cfg.MaxUses }
+func (l *Lease) Complete() bool {
+	l.pool.mu.Lock()
+	defer l.pool.mu.Unlock()
+	l.dev.uses++
+	_ = l.pool.save(l.dev.slot, l.dev.uses, l.dev.state)
+	if l.pool.cfg.MaxUses > 0 && l.dev.uses >= l.pool.cfg.MaxUses {
+		l.dev.retired = true
+		l.pool.retired++
+		return true
+	}
+	return false
+}
+func (l *Lease) Close() {
+	if l == nil || l.pool == nil {
+		return
+	}
+	l.pool.mu.Lock()
+	if !l.released {
+		l.released = true
+		l.dev.inUse = false
+		if l.dev.retired {
+			for i, d := range l.pool.devices {
+				if d == l.dev {
+					l.pool.devices = append(l.pool.devices[:i], l.pool.devices[i+1:]...)
+					break
+				}
+			}
+			_ = os.Remove(l.pool.path(l.dev.slot))
+		}
+		l.pool.signalLocked()
+	}
+	l.pool.mu.Unlock()
+}
+func (l *Lease) Identity(ctx context.Context, providerProxy *proxyfetch.Endpoint) (Identity, error) {
+	for {
+		l.pool.mu.Lock()
+		now := time.Now()
+		if l.dev.identity != nil && now.Before(l.dev.headerExpiry) && l.dev.headerUses < l.pool.cfg.HeaderMaxUses {
+			l.dev.headerUses++
+			v := cloneIdentity(l.dev.identity)
+			l.pool.mu.Unlock()
+			return v, nil
+		}
+		if !l.dev.headerLoading {
+			l.dev.headerLoading = true
+			l.pool.mu.Unlock()
+			v, err := l.pool.identity(ctx, l.dev, providerProxy)
+			l.pool.mu.Lock()
+			l.dev.headerLoading = false
+			if err == nil {
+				l.dev.identity = cloneIdentity(v)
+				l.dev.headerUses = 1
+				l.dev.headerExpiry = time.Now().Add(l.pool.cfg.HeaderTTL)
+			}
+			l.pool.signalLocked()
+			l.pool.mu.Unlock()
+			return v, err
+		}
+		wait := l.pool.notify
+		l.pool.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wait:
+		}
+	}
+}
+
+func cloneIdentity(src Identity) Identity {
+	dst := make(Identity, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+type clientInfo struct {
+	ClientInfo string `json:"client_info"`
+	UserAgent  string `json:"user_agent"`
+}
+
+func (p *Pool) client(ctx context.Context, ep *proxyfetch.Endpoint) (*http.Client, *http.Transport, error) {
+	return newHTTPClient(ep, p.cfg.Timeout)
+}
+func readLimited(resp *http.Response) ([]byte, error) {
+	defer resp.Body.Close()
+	b, e := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if e != nil {
+		return nil, e
+	}
+	if len(b) > maxBody {
+		return nil, errors.New("response too large")
+	}
+	if resp.StatusCode != 200 {
+		return nil, &Error{Stage: "http", HTTP: resp.StatusCode}
+	}
+	return b, nil
+}
+func (p *Pool) request(ctx context.Context, client *http.Client, method, u string, body []byte, headers map[string]string) ([]byte, error) {
+	req, e := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(body))
+	if e != nil {
+		return nil, e
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, e
+	}
+	return readLimited(resp)
+}
+func (p *Pool) getClientInfo(ctx context.Context, c *http.Client) (clientInfo, error) {
+	b, e := p.request(ctx, c, "GET", strings.TrimRight(p.cfg.Origin, "/")+"/v3/client_info", nil, nil)
+	if e != nil {
+		return clientInfo{}, e
+	}
+	var v clientInfo
+	if json.Unmarshal(b, &v) != nil || v.ClientInfo == "" || v.UserAgent == "" || strings.ContainsAny(v.ClientInfo+v.UserAgent, "\r\n") {
+		return v, &Error{Stage: "client_info_format"}
+	}
+	return v, nil
+}
+func appleHeaders(info clientInfo, st deviceState) map[string]string {
+	id, _ := base64.StdEncoding.DecodeString(st.Identifier)
+	sum := sha256.Sum256(id)
+	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])
+	return map[string]string{"X-Mme-Client-Info": info.ClientInfo, "User-Agent": info.UserAgent, "Content-Type": "text/x-xml-plist", "X-Apple-I-MD-LU": hex.EncodeToString(sum[:]), "X-Mme-Device-Id": uuid, "X-Apple-I-Client-Time": time.Now().UTC().Format("2006-01-02T15:04:05Z"), "X-Apple-I-TimeZone": "UTC", "X-Apple-Locale": "en_US"}
+}
+func plistMap(data []byte) (map[string]any, error) {
+	var v map[string]any
+	_, e := plist.Unmarshal(data, &v)
+	return v, e
+}
+func mapValue(v any) (map[string]any, bool) { m, ok := v.(map[string]any); return m, ok }
+func stringValue(v any) (string, bool)      { s, ok := v.(string); return s, ok }
+func intValue(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case uint64:
+		return int(n), true
+	case uint:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+func (p *Pool) applePlist(ctx context.Context, c *http.Client, u string, st deviceState, info clientInfo, fields map[string]any) (map[string]any, error) {
+	body, e := plist.Marshal(map[string]any{"Header": map[string]any{}, "Request": fields}, plist.XMLFormat)
+	if e != nil {
+		return nil, e
+	}
+	b, e := p.request(ctx, c, "POST", u, body, appleHeaders(info, st))
+	if e != nil {
+		return nil, e
+	}
+	doc, e := plistMap(b)
+	if e != nil {
+		return nil, e
+	}
+	res, ok := mapValue(doc["Response"])
+	if !ok {
+		return nil, &Error{Stage: "provisioning_format"}
+	}
+	if status, ok := mapValue(res["Status"]); ok {
+		if ec, ok := intValue(status["ec"]); ok && ec != 0 {
+			return nil, &Error{Stage: "provisioning", Code: ec}
+		}
+	}
+	return res, nil
+}
+func (p *Pool) provision(ctx context.Context, d *device, ep *proxyfetch.Endpoint) error {
+	if p.cfg.Mock {
+		v := base64.StdEncoding.EncodeToString([]byte("pure-go-mock-adi"))
+		d.state.ADIPB = &v
+		return p.save(d.slot, d.uses, d.state)
+	}
+	client, tr, e := p.client(ctx, ep)
+	if e != nil {
+		return e
+	}
+	defer tr.CloseIdleConnections()
+	info, e := p.getClientInfo(ctx, client)
+	if e != nil {
+		return e
+	}
+	b, e := p.request(ctx, client, "GET", p.cfg.LookupURL, nil, appleHeaders(info, d.state))
+	if e != nil {
+		return e
+	}
+	lookup, e := plistMap(b)
+	if e != nil {
+		return e
+	}
+	urls, ok := mapValue(lookup["urls"])
+	if !ok {
+		return &Error{Stage: "lookup_format"}
+	}
+	origin, _ := url.Parse(p.cfg.Origin)
+	scheme := "wss"
+	if origin.Scheme == "http" {
+		scheme = "ws"
+	}
+	wsURL := scheme + "://" + origin.Host + strings.TrimRight(origin.Path, "/") + "/v3/provisioning_session"
+	conn, resp, e := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: client, CompressionMode: websocket.CompressionDisabled})
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if e != nil {
+		return &Error{Stage: "websocket", Err: e}
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	conn.SetReadLimit(maxBody)
+	for i := 0; i < 8; i++ {
+		_, raw, e := conn.Read(ctx)
+		if e != nil {
+			return &Error{Stage: "provisioning_receive", Err: e}
+		}
+		var msg map[string]any
+		if json.Unmarshal(raw, &msg) != nil {
+			return &Error{Stage: "provisioning_message"}
+		}
+		kind, _ := stringValue(msg["result"])
+		reply := map[string]any{}
+		switch kind {
+		case "GiveIdentifier":
+			reply["identifier"] = d.state.Identifier
+		case "GiveStartProvisioningData":
+			u, ok := stringValue(urls["midStartProvisioning"])
+			if !ok {
+				return &Error{Stage: "lookup_format"}
+			}
+			res, e := p.applePlist(ctx, client, u, d.state, info, map[string]any{})
+			if e != nil {
+				return e
+			}
+			reply["spim"] = res["spim"]
+		case "GiveEndProvisioningData":
+			u, ok := stringValue(urls["midFinishProvisioning"])
+			if !ok {
+				return &Error{Stage: "lookup_format"}
+			}
+			res, e := p.applePlist(ctx, client, u, d.state, info, map[string]any{"cpim": msg["cpim"]})
+			if e != nil {
+				return e
+			}
+			reply["ptm"] = res["ptm"]
+			reply["tk"] = res["tk"]
+		case "ProvisioningSuccess":
+			adi, ok := stringValue(msg["adi_pb"])
+			raw, e := base64.StdEncoding.DecodeString(adi)
+			if !ok || e != nil || len(raw) == 0 {
+				return &Error{Stage: "invalid_state"}
+			}
+			d.state.ADIPB = &adi
+			return p.save(d.slot, d.uses, d.state)
+		default:
+			return &Error{Stage: "provisioning_message"}
+		}
+		out, _ := json.Marshal(reply)
+		if e = conn.Write(ctx, websocket.MessageText, out); e != nil {
+			return &Error{Stage: "provisioning_send", Err: e}
+		}
+	}
+	return &Error{Stage: "provisioning_incomplete"}
+}
+func (p *Pool) identity(ctx context.Context, d *device, ep *proxyfetch.Endpoint) (Identity, error) {
+	if p.cfg.Mock {
+		id, _ := base64.StdEncoding.DecodeString(d.state.Identifier)
+		return mockIdentity(id), nil
+	}
+	client, tr, e := p.client(ctx, ep)
+	if e != nil {
+		return nil, e
+	}
+	defer tr.CloseIdleConnections()
+	info, e := p.getClientInfo(ctx, client)
+	if e != nil {
+		return nil, e
+	}
+	payload, _ := json.Marshal(map[string]any{"identifier": d.state.Identifier, "adi_pb": d.state.ADIPB})
+	b, e := p.request(ctx, client, "POST", strings.TrimRight(p.cfg.Origin, "/")+"/v3/get_headers", payload, map[string]string{"Content-Type": "application/json", "User-Agent": info.UserAgent})
+	if e != nil {
+		return nil, e
+	}
+	var result map[string]any
+	if json.Unmarshal(b, &result) != nil || result["result"] != "Headers" {
+		return nil, &Error{Stage: "get_headers_format"}
+	}
+	identity := Identity{}
+	for k, v := range appleHeaders(info, d.state) {
+		identity[k] = v
+	}
+	for _, k := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO"} {
+		v, ok := stringValue(result[k])
+		if !ok || v == "" {
+			return nil, &Error{Stage: "get_headers_format"}
+		}
+		identity[k] = v
+	}
+	identity["X-Apple-I-SRL-NO"] = "0"
+	return identity, nil
+}
+func mockIdentity(id []byte) Identity {
+	sum := sha256.Sum256(id)
+	uuid := fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])
+	return Identity{"X-Apple-I-MD": "mock-md", "X-Apple-I-MD-M": "mock-mdm", "X-Apple-I-MD-RINFO": "17106176", "X-Apple-I-MD-LU": hex.EncodeToString(sum[:]), "X-Mme-Device-Id": uuid, "X-Mme-Client-Info": "<MacBookPro11,4> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>", "User-Agent": "akd/1.0 CFNetwork/902.2 Darwin/17.7.0", "X-Apple-Locale": "en_US"}
+}

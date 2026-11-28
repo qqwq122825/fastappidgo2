@@ -25,7 +25,11 @@ func main() {
 	if limits.Warning != "" {
 		log.Printf("FD note: %s", limits.Warning)
 	}
-	app := server.New(server.Config{ProxyAPIURL: os.Getenv("PROXY_API_URL")})
+	app := server.New(server.Config{
+		ProxyAPIURL:       os.Getenv("PROXY_API_URL"),
+		ProxySettingsPath: os.Getenv("PROXYFLOW_SETTINGS_PATH"),
+		DeviceRoot:        os.Getenv("VERIFIER_DEVICE_ROOT"),
+	})
 	srv := &http.Server{Addr: *addr, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -35,7 +39,7 @@ func main() {
 	defer done()
 	errs := make(chan error, 1)
 	go func() { errs <- srv.Serve(listener) }()
-	log.Printf("SOCKS5 proxy test: http://%s (Google requests go through SOCKS5; credentials are not logged)", listener.Addr())
+	log.Printf("ProxyFlow console: http://%s (proxy test + optional device registration/account verification; credentials are not logged)", listener.Addr())
 	select {
 	case <-stop.Done():
 	case err = <-errs:

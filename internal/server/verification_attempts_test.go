@@ -1,0 +1,293 @@
+package server
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"concurrentgo/internal/verifier"
+)
+
+const (
+	attemptPasswordCanary  = "PASSWORD_CANARY_ATTEMPT_7f6d"
+	attemptProxyUserCanary = "PROXY_USER_CANARY_ATTEMPT_8a2c"
+	attemptProxyPassCanary = "PROXY_PASS_CANARY_ATTEMPT_9b3e"
+	attemptProviderCanary  = "PROVIDER_URL_CANARY_ATTEMPT_1c4f"
+)
+
+func verificationAttemptProvider(t *testing.T, host string, port int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ip": host, "port": port, "username": attemptProxyUserCanary, "password": attemptProxyPassCanary,
+		})
+	}))
+}
+
+func createVerificationAttemptRun(t *testing.T, provider string, root string, attempts int) (*Server, Snapshot) {
+	t.Helper()
+	s := New(Config{DeviceRoot: root, ProxySettingsPath: filepath.Join(root, "settings", "proxy.json")})
+	payload, err := json.Marshal(map[string]any{
+		"mode":          "account_verification",
+		"proxy_api_url": provider + "?token=" + attemptProviderCanary,
+		"accounts":      []string{"attempt-fixture@example.test----" + attemptPasswordCanary},
+		"concurrency":   1, "max_attempts": attempts, "timeout_seconds": 30,
+		"anisette_proxy": true, "device_max_uses": 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := request(t, s.Handler(), http.MethodPost, "/api/runs", string(payload))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create=%d body=%s", w.Code, w.Body.String())
+	}
+	var initial Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	return s, initial
+}
+
+func readVerificationAttemptJSONL(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var records []map[string]any
+	scan := bufio.NewScanner(f)
+	for scan.Scan() {
+		var v map[string]any
+		if err := json.Unmarshal(scan.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, v)
+	}
+	if err := scan.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return records
+}
+
+func assertNoAttemptCanaries(t *testing.T, label string, data []byte) {
+	t.Helper()
+	for _, canary := range []string{attemptPasswordCanary, attemptProxyUserCanary, attemptProxyPassCanary, attemptProviderCanary} {
+		if strings.Contains(string(data), canary) {
+			t.Fatalf("%s leaked %s", label, canary)
+		}
+	}
+}
+
+func TestVerificationAttemptThreeAttemptsHistoryJSONLAndNoLeak(t *testing.T) {
+	provider := verificationAttemptProvider(t, "127.0.0.1", 1) // closed local port: no external traffic
+	defer provider.Close()
+	root := t.TempDir()
+	s, initial := createVerificationAttemptRun(t, provider.URL, root, 3)
+	final := awaitRun(t, s, initial.ID)
+	if final.Completed != 1 || final.Failed != 1 || final.Canceled != 0 {
+		t.Fatalf("counts=%+v", final)
+	}
+	task := final.Tasks[0]
+	if task.Attempt != 3 || len(task.VerificationAttempts) != 3 {
+		t.Fatalf("attempts=%d history=%+v", task.Attempt, task.VerificationAttempts)
+	}
+	wantRelations := []string{"first", "same", "same"}
+	wantDecisions := []string{"retry_reacquire_proxy", "retry_reacquire_proxy", "exhausted"}
+	var sum int64
+	for i, attempt := range task.VerificationAttempts {
+		if attempt.Attempt != i+1 || attempt.Kind != "anisette" || attempt.Stage != "register" || attempt.ProxyAction != "reacquired" || attempt.ProxyRelation != wantRelations[i] || attempt.Decision != wantDecisions[i] {
+			t.Fatalf("attempt[%d]=%+v", i, attempt)
+		}
+		if attempt.AttemptMS < 0 || attempt.CheckMS != 0 {
+			t.Fatalf("timing[%d]=%+v", i, attempt)
+		}
+		sum += attempt.AttemptMS
+	}
+	if task.TotalElapsedMS < sum {
+		t.Fatalf("total_ms=%d < attempt sum=%d", task.TotalElapsedMS, sum)
+	}
+	snapshotJSON, _ := json.Marshal(final)
+	assertNoAttemptCanaries(t, "snapshot", snapshotJSON)
+	records := readVerificationAttemptJSONL(t, taskResultPath(final))
+	if len(records) != 1 {
+		t.Fatalf("jsonl records=%d", len(records))
+	}
+	persisted, _ := json.Marshal(records[0])
+	assertNoAttemptCanaries(t, "jsonl", persisted)
+	var persistedHistory []VerificationAttempt
+	rawHistory, _ := json.Marshal(records[0]["attempt_history"])
+	if err := json.Unmarshal(rawHistory, &persistedHistory); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(persistedHistory, task.VerificationAttempts) {
+		t.Fatalf("jsonl history mismatch\napi=%+v\njsonl=%+v", task.VerificationAttempts, persistedHistory)
+	}
+	if got := int64(records[0]["total_ms"].(float64)); got != task.TotalElapsedMS {
+		t.Fatalf("jsonl total_ms=%d api=%d", got, task.TotalElapsedMS)
+	}
+	if records[0]["kind"] != task.VerificationKind || records[0]["stage"] != task.VerificationStage {
+		t.Fatalf("final diagnostic mismatch: %+v vs %+v", records[0], task)
+	}
+	t.Logf("THREE_HISTORY relations=%v actions=%v decisions=%v total_ms=%d sum_attempt_ms=%d", wantRelations, []string{"reacquired", "reacquired", "reacquired"}, wantDecisions, task.TotalElapsedMS, sum)
+}
+
+func taskResultPath(s Snapshot) string { return s.ResultFile }
+
+func TestVerificationAttemptChangedRelationRoundTripAndSnapshotIsolation(t *testing.T) {
+	ec := -1
+	history := []VerificationAttempt{
+		{Attempt: 1, Status: "error", Kind: "network", Stage: "init", AttemptMS: 4, CheckMS: 3, ProxyAction: "reacquired", ProxyRelation: "first", Decision: "retry_reacquire_proxy"},
+		{Attempt: 2, Status: "error", Kind: "network", Stage: "init", AttemptMS: 5, CheckMS: 4, ProxyAction: "reacquired", ProxyRelation: "changed", Decision: "exhausted", AppleEC: &ec},
+	}
+	r := &Run{state: Snapshot{Mode: AccountVerificationMode, Tasks: []Task{{ID: 1, Status: "queued"}}, VerificationStatus: map[string]int{}}}
+	row := verifierRow{Email: "safe-label@example.test", Status: "error", Kind: "network", Stage: "init", Attempts: 2, TotalMS: 11, EC: &ec, AttemptHistory: history}
+	r.applyVerificationIndex(0, row)
+	first := r.snapshot()
+	if first.Tasks[0].VerificationAttempts[1].ProxyRelation != "changed" || first.Tasks[0].VerificationAttempts[1].ProxyAction != "reacquired" || first.Tasks[0].TotalElapsedMS != 11 {
+		t.Fatalf("roundtrip=%+v", first.Tasks[0])
+	}
+	first.Tasks[0].VerificationAttempts[1].ProxyRelation = "mutated"
+	if got := r.snapshot().Tasks[0].VerificationAttempts[1].ProxyRelation; got != "changed" {
+		t.Fatalf("snapshot aliases history: %q", got)
+	}
+	t.Log("CHANGED_RELATION preserved; snapshot history is isolated")
+}
+
+func TestVerificationAttemptCancellationStopsAfterOneAttempt(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan struct{}, 1)
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		accepted <- struct{}{}
+		_, _ = io.Copy(io.Discard, conn) // hold SOCKS negotiation until cancellation closes it
+	}()
+	addr := listener.Addr().(*net.TCPAddr)
+	provider := verificationAttemptProvider(t, addr.IP.String(), addr.Port)
+	defer provider.Close()
+	root := t.TempDir()
+	s, initial := createVerificationAttemptRun(t, provider.URL, root, 3)
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy was not reached")
+	}
+	w := request(t, s.Handler(), http.MethodPost, "/api/runs/"+initial.ID+"/cancel", "")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("cancel=%d body=%s", w.Code, w.Body.String())
+	}
+	final := awaitRun(t, s, initial.ID)
+	if final.Status != "canceled" || final.Completed != 1 || final.Canceled != 1 || final.Failed != 0 {
+		t.Fatalf("cancel counts=%+v", final)
+	}
+	task := final.Tasks[0]
+	if task.Status != "canceled" || task.Attempt != 1 || len(task.VerificationAttempts) != 1 || task.VerificationAttempts[0].Decision != "canceled" || task.VerificationAttempts[0].Kind != "canceled" {
+		t.Fatalf("cancel task=%+v", task)
+	}
+	data, _ := json.Marshal(final)
+	assertNoAttemptCanaries(t, "canceled snapshot", data)
+	select {
+	case <-peerDone:
+	case <-time.After(time.Second):
+		t.Fatal("canceled SOCKS connection remained open")
+	}
+	t.Logf("CANCEL_STOP attempts=%d decision=%s failed=%d canceled=%d", task.Attempt, task.VerificationAttempts[0].Decision, final.Failed, final.Canceled)
+}
+
+func TestVerificationAttemptDecisionMatrix(t *testing.T) {
+	cases := []struct {
+		status, kind string
+		n, max       int
+		reacquire    bool
+		want         string
+	}{
+		{"error", "network", 1, 3, true, "retry_reacquire_proxy"},
+		{"error", "protocol", 1, 3, false, "retry_same_proxy"},
+		{"error", "network", 3, 3, true, "exhausted"},
+		{"valid", "", 1, 3, false, "conclusive"},
+		{"canceled", "canceled", 1, 3, false, "canceled"},
+	}
+	for _, tc := range cases {
+		got := verificationAttemptDecision(verifierResult(tc.status, tc.kind), tc.n, tc.max, tc.reacquire)
+		if got != tc.want {
+			t.Fatalf("%+v got=%q", tc, got)
+		}
+	}
+	t.Log("DECISIONS same/reacquire/exhausted/conclusive/canceled verified")
+}
+
+func verifierResult(status, kind string) verifier.Result {
+	return verifier.Result{Status: status, Kind: kind}
+}
+
+func TestVerificationAttemptCancellationJSONLConsistencyRepeated(t *testing.T) {
+	missing := 0
+	const rounds = 24
+	for i := 0; i < rounds; i++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted := make(chan struct{}, 1)
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			accepted <- struct{}{}
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+		addr := listener.Addr().(*net.TCPAddr)
+		provider := verificationAttemptProvider(t, addr.IP.String(), addr.Port)
+		root := t.TempDir()
+		s, initial := createVerificationAttemptRun(t, provider.URL, root, 3)
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("proxy was not reached")
+		}
+		request(t, s.Handler(), http.MethodPost, "/api/runs/"+initial.ID+"/cancel", "")
+		final := awaitRun(t, s, initial.ID)
+		records := readVerificationAttemptJSONL(t, final.ResultFile)
+		if len(records) == 0 {
+			missing++
+		}
+		if len(records) > 1 {
+			t.Fatalf("round %d records=%d", i, len(records))
+		}
+		provider.Close()
+		listener.Close()
+		select {
+		case <-peerDone:
+		case <-time.After(time.Second):
+			t.Fatal("peer remained open")
+		}
+	}
+	t.Logf("CANCEL_JSONL rounds=%d missing=%d", rounds, missing)
+	if missing != 0 {
+		t.Fatalf("canceled rows missing from JSONL in %d/%d runs", missing, rounds)
+	}
+}

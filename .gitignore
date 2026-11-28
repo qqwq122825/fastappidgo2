@@ -3,3 +3,16 @@
 bin/
 artifacts/
 .DS_Store
+
+# Persistent verifier state
+/data/
+/.venv/
+
+# Secrets and local runtime state (never publish)
+.env.*
+*.key
+*.p12
+*.pfx
+credentials.json
+**/data/
+proxy-source.json

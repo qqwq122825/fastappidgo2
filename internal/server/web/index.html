@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <meta name="description" content="Go SOCKS5 代理并发请求控制台，实时查看每个任务的代理获取、连接与 HTTP 请求结果。">
-  <title>ProxyFlow · Go 并发控制台</title>
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Go 有界并发控制台，支持代理链路测试，以及带持久化设备注册的账号验证模式。">
+  <title>GSA 校验控制台</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -13,28 +13,32 @@
   <div class="ambient" aria-hidden="true"></div>
   <div class="shell">
     <header class="header">
-      <a class="brand" href="/" aria-label="ProxyFlow 首页"><span class="brand-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span>Proxy<span class="brand-light">Flow</span></span><span class="brand-tag">GO ENGINE</span></a>
-      <div class="service-status" id="service-status"><span class="status-dot" aria-hidden="true"></span><span id="service-label">正在连接本地服务</span></div>
+      <a class="brand" href="/" aria-label="GSA 校验控制台首页"><span>GSA 校验控制台</span><span class="brand-tag">极简模型</span></a>
+      <div class="header-actions"><button id="quick-cancel" class="quick-cancel" type="button" hidden disabled>立即取消</button><div class="service-status" id="service-status"><span class="status-dot" aria-hidden="true"></span><span id="service-label">正在连接本地服务</span></div></div>
     </header>
 
     <main>
       <section class="intro" aria-labelledby="page-title">
-        <div><p class="eyebrow"><span aria-hidden="true">//</span> CONCURRENCY WORKSPACE</p><h1 id="page-title">代理链路，<span>并发可见。</span></h1><p class="intro-description">获取 SOCKS5 代理，并发访问 Google。<br class="mobile-break">展示每个请求的真实 HTTP 返回码、耗时与结果。</p></div>
+        <div><p class="eyebrow"><span aria-hidden="true">//</span> CONCURRENCY WORKSPACE</p><h1 id="page-title">代理链路，<span>并发可见。</span></h1><p class="intro-description">保留原代理测试核心，并接入持久化设备注册与账号验证。<br class="mobile-break">两种模式共享有界并发、取消和实时结果。</p></div>
         <div class="flow" aria-label="请求链路：Go 并发任务，获取 SOCKS5，通过代理访问 Google"><span class="flow-node"><b>Go</b><small>并发调度</small></span><span class="flow-line" aria-hidden="true"></span><span class="flow-node"><b>SOCKS5</b><small>代理隧道</small></span><span class="flow-line" aria-hidden="true"></span><span class="flow-node flow-target"><b>HTTPS</b><small>目标响应</small></span></div>
       </section>
 
       <div class="workspace">
         <section class="panel configuration" aria-labelledby="config-title">
-          <div class="panel-heading"><div><p class="eyebrow">CONFIGURATION</p><h2 id="config-title">新建并发任务</h2></div><span class="subtle-chip">SOCKS5</span></div>
+          <div class="panel-heading"><div><p class="eyebrow">TASK SETTINGS</p><h2 id="config-title">任务设置</h2></div><span class="subtle-chip" id="mode-chip">代理测试</span></div>
           <form id="run-form">
-            <div class="field"><label for="proxy-url">代理来源 <span class="required" aria-hidden="true">*</span></label><div class="secret-input"><input id="proxy-url" name="proxy_api_url" type="password" placeholder="代理 API URL 或 socks5://…" autocomplete="off" spellcheck="false" required aria-describedby="proxy-help"><button id="toggle-secret" class="secret-toggle" type="button" aria-label="显示代理来源" aria-pressed="false">显示</button></div><p class="field-help" id="proxy-help">支持返回代理的 API，或直接填写 SOCKS5 地址。敏感信息不会保存到浏览器。</p></div>
-            <div class="field"><label for="target-url">目标地址</label><input id="target-url" name="target_url" type="url" value="https://www.google.com/" required spellcheck="false"><p class="field-help">默认请求 Google 页面，返回码来自服务端经 SOCKS5 的真实 HTTP 响应。</p></div>
-            <div class="field-grid"><div class="field"><label for="total">总请求数</label><input id="total" name="total" type="number" min="1" max="10000" step="1" value="1000" required inputmode="numeric"></div><div class="field"><label for="concurrency">并发数</label><input id="concurrency" name="concurrency" type="number" min="1" max="2000" step="1" value="1000" required inputmode="numeric"></div></div>
-            <div class="field"><label for="proxy-count-input">代理池数量</label><input id="proxy-count-input" name="proxy_count" type="number" min="1" max="2000" step="1" value="1000" required inputmode="numeric"><p class="field-help">预先获取后轮询复用，最多 2 批、每批最多 1000 个。代理端点数不等于独立出口 IP 数。</p></div>
+            <div class="field"><label for="run-mode">运行模式</label><select id="run-mode" name="mode"><option value="proxy_test">代理链路测试</option><option value="account_verification" selected>设备注册 + 账号验证</option></select><p class="field-help" id="mode-help">代理测试模式保持现有 Go 核心逻辑不变。</p></div>
+            <div class="config-device-inventory verification-only" id="config-device-inventory"><div class="inventory-title"><span>设备库存</span><small id="config-device-source">正在读取本地设备</small></div><div class="inventory-values"><span title="已注册且未退役的本地记录，包含使用中设备，不代表在线探测结果">可用<strong id="config-device-available">0</strong></span><span title="当前未被任务占用的设备">空闲<strong id="config-device-idle">0</strong></span><span>已注册<strong id="config-device-registered">0</strong></span><span>使用中<strong id="config-device-in-use">0</strong></span><span>注册中<strong id="config-device-registering">0</strong></span></div><div class="inventory-footer"><p class="inventory-help" id="inventory-help">仅清除持久化设备状态，不删除结果或代理配置；下次验证会重新注册。</p><button id="clear-devices" class="button button-cancel inventory-clear" type="button" aria-describedby="inventory-help device-clear-status">清空设备</button></div><p class="device-clear-status" id="device-clear-status" role="status" aria-live="polite"></p></div>
+            <div class="field"><label for="proxy-url">代理来源 <span class="required" aria-hidden="true">*</span></label><div class="secret-input"><input id="proxy-url" name="proxy_api_url" type="password" placeholder="代理 API URL 或 socks5://…" autocomplete="off" spellcheck="false" required aria-describedby="proxy-help proxy-save-status"><button id="toggle-secret" class="secret-toggle" type="button" aria-label="显示代理来源" aria-pressed="false">显示</button></div><div class="proxy-save-actions"><button id="save-proxy" class="button button-secondary" type="button">保存到本机</button><button id="forget-proxy" class="button button-secondary" type="button" hidden>删除已保存配置</button></div><p class="proxy-save-status" id="proxy-save-status" role="status" aria-live="polite">尚未保存；保存后刷新页面不必重复填写。</p><p class="field-help" id="proxy-help">支持返回代理的 API，或直接填写 SOCKS5 地址。敏感信息不会保存到浏览器。</p></div>
+            <div class="proxy-only"><div class="field"><label for="target-url">目标地址</label><input id="target-url" name="target_url" type="url" value="https://www.google.com/" required spellcheck="false"><p class="field-help">默认请求 Google 页面，返回码来自服务端经 SOCKS5 的真实 HTTP 响应。</p></div></div>
+            <div class="verification-only" hidden><div class="field"><label for="accounts-file">账号文件</label><label class="file-drop" for="accounts-file"><strong>点击选择 .txt 文件</strong><span>每行：账号----密码</span></label><input id="accounts-file" class="file-input" type="file" accept=".txt,text/plain"><p class="field-help" id="accounts-file-note">文件条数不设业务上限；下方只预览前 10 条，完整文件仍会提交。</p></div><div class="field"><label for="accounts-input">账号列表 / 文件预览</label><textarea id="accounts-input" rows="7" placeholder="手动输入时每行一条；导入文件仅预览前 10 条" spellcheck="false" autocomplete="off"></textarea><p class="field-help">密码仅保存在当前 Go 任务内存中，不写入设备状态、结果或日志。</p></div></div>
+            <div class="field-grid"><div class="field proxy-only"><label for="total">总请求数</label><input id="total" name="total" type="number" min="1" max="10000" step="1" value="1000" required inputmode="numeric"></div><div class="field"><label for="concurrency">并发数</label><input id="concurrency" name="concurrency" type="number" min="1" max="4000" step="1" value="1000" required inputmode="numeric"></div></div>
+            <div class="proxy-only"><div class="field"><label for="proxy-count-input">代理池数量</label><input id="proxy-count-input" name="proxy_count" type="number" min="1" max="2000" step="1" value="1000" required inputmode="numeric"><p class="field-help">预先获取后轮询复用，最多 2 批、每批最多 1000 个。代理端点数不等于独立出口 IP 数。</p></div>
             <div class="field"><label for="response-mode">完成条件</label><select id="response-mode" name="response_mode" aria-describedby="response-mode-help"><option value="status_only" selected>收到HTTP状态（推荐）</option><option value="sample_body">再读取最多64KiB响应</option></select><p class="field-help" id="response-mode-help">默认收到响应头即按 HTTP 状态判定，不保证正文完整。响应采样模式保留正文读取错误，采样也不等于完整下载。</p></div>
-            <div class="field"><label for="proxy-ttl">代理TTL（秒）</label><input id="proxy-ttl" name="proxy_ttl_seconds" type="number" min="1" max="86400" step="1" value="60" required inputmode="numeric" aria-describedby="proxy-ttl-help"><p class="field-help" id="proxy-ttl-help">按领取时间计时，默认预留5秒安全余量；本轮池过期不会暗中追加取代理，重新测试会重新领取。</p></div>
+            <div class="field"><label for="proxy-ttl">代理TTL（秒）</label><input id="proxy-ttl" name="proxy_ttl_seconds" type="number" min="1" max="86400" step="1" value="60" required inputmode="numeric" aria-describedby="proxy-ttl-help"><p class="field-help" id="proxy-ttl-help">按领取时间计时，默认预留5秒安全余量；本轮池过期不会暗中追加取代理，重新测试会重新领取。</p></div></div>
+            <div class="verification-only" hidden><div class="field-grid"><div class="field"><label for="device-max-uses">单设备使用上限</label><input id="device-max-uses" type="number" min="0" max="100000" step="1" value="100" inputmode="numeric"><p class="field-help">达到上限后销毁并注册新设备；0 表示不限。</p></div><div class="field"><label for="header-max-uses">公共头使用上限</label><input id="header-max-uses" type="number" min="1" max="100000" step="1" value="100" inputmode="numeric"><p class="field-help">同一设备独立缓存；超限或过期后刷新。</p></div></div><div class="field"><label for="register-workers">设备注册并发</label><input id="register-workers" type="number" min="0" max="4000" step="1" value="0" inputmode="numeric"><p class="field-help">0 跟随验证并发；注册与设备租约独立。</p></div><div class="check-row"><label><input id="verify-web" type="checkbox"> 对 repair 结果执行 Web 复核</label><label><input id="anisette-proxy" type="checkbox"> 设备注册/公共头也走代理</label></div></div>
             <div class="field-grid"><div class="field"><label for="timeout">单次超时 <span class="unit">秒</span></label><input id="timeout" name="timeout_seconds" type="number" min="1" max="120" step="1" value="20" required inputmode="numeric"></div><div class="field"><label for="attempts">最多尝试次数</label><input id="attempts" name="max_attempts" type="number" min="1" max="5" step="1" value="3" required inputmode="numeric"></div></div>
-            <div class="config-note"><span aria-hidden="true">i</span><p>并发数是同时执行的任务上限，不是总请求数。高并发需要代理供应方、网络和系统资源共同支持。</p></div>
+            <div class="config-note"><span aria-hidden="true">i</span><p>并发数是同时执行的任务上限，不是总请求数；账号验证模式超过账号数时会自动按账号数执行。高并发需要代理供应方、网络和系统资源共同支持。</p></div>
             <button id="start-button" class="button button-primary" type="submit"><span class="play-icon" aria-hidden="true"></span><span id="start-label">开始 1000 路测试</span></button>
             <p class="form-message" id="form-message" role="alert" hidden></p>
           </form>
@@ -42,17 +46,49 @@
 
         <div class="monitor">
           <section class="panel execution" aria-labelledby="execution-title">
-            <div class="panel-heading"><div><p class="eyebrow">EXECUTION OVERVIEW</p><h2 id="execution-title">运行概览</h2></div><span class="run-badge" id="run-badge">未开始</span></div>
+            <div class="panel-heading"><div><p class="eyebrow">PROGRESS & RESULTS</p><h2 id="execution-title">进度与结果</h2></div><span class="run-badge" id="run-badge">未开始</span></div>
             <div class="metrics">
-              <div class="metric"><span class="metric-label">已完成</span><div><strong id="completed-count">0</strong><span class="metric-denominator" id="total-count">/ 0</span></div><span class="metric-footnote" id="completion-percent">等待新任务</span></div>
-              <div class="metric success"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span>成功</span><strong id="success-count">0</strong><span class="metric-footnote" id="success-description">HTTP 2xx，仅状态</span></div>
-              <div class="metric failure"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span>失败</span><strong id="failure-count">0</strong><span class="metric-footnote">已用尽重试或不可重试</span></div>
-              <div class="metric active"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span>正在访问</span><strong id="active-count">0</strong><span class="metric-footnote" id="queued-count">峰值 0 · 已取消 0</span></div>
+              <div class="metric"><span class="metric-label">已结束（含取消）</span><div class="metric-total-values"><strong id="completed-count">0</strong><span class="metric-denominator" id="total-count">/ 0</span></div><span class="metric-footnote" id="completion-percent">等待新任务</span><span class="processed-note">已得到结果 <b id="processed-count">0</b> 条 · 不含取消</span></div>
+              <div class="metric success"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span id="success-title">成功</span></span><strong id="success-count">0</strong><span class="metric-footnote" id="success-description">HTTP 2xx，仅状态</span></div>
+              <div class="metric failure"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span id="failure-title">失败</span></span><strong id="failure-count">0</strong><span class="metric-footnote" id="failure-description">已用尽重试或不可重试</span></div>
+              <div class="metric speed"><span class="metric-label">当前结果速度</span><strong id="hourly-speed">采样中</strong><span class="metric-footnote" id="hourly-speed-note">至少需要 1 秒有效窗口；不是请求速率</span><span class="average-result-label" id="average-result-speed-label">平均结果速度（截至结束）</span><span class="average-result-value"><b id="average-result-speed">—</b> <small>结果条/小时</small></span></div>
+              <div class="metric active"><span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span id="active-title">正在访问</span></span><strong id="active-count">0</strong><span class="metric-footnote" id="queued-count">峰值 0 · 已取消 0</span></div>
+            </div>
+            <div class="verdict-grid verification-dashboard-only" hidden>
+              <div class="positive"><span>密码正确</span><strong id="verdict-valid">0</strong></div>
+              <div class="negative"><span>密码错误</span><strong id="verdict-wrong">0</strong></div>
+              <div><span>锁定</span><strong id="verdict-locked">0</strong></div>
+              <div><span>双重验证</span><strong id="verdict-2fa">0</strong></div>
+              <div><span>不存在</span><strong id="verdict-missing">0</strong></div>
+              <div><span>需要真机</span><strong id="verdict-mac">0</strong></div>
+              <div><span>超时</span><strong id="verdict-timeout">0</strong></div>
+              <div class="other-card"><button id="verdict-other-button" type="button" aria-expanded="false" aria-controls="other-details"><span>其他 · 查看明细 <span aria-hidden="true">↗</span></span><strong id="verdict-other">0</strong></button></div>
+            </div>
+            <section class="other-details" id="other-details" hidden aria-labelledby="other-details-title">
+              <div class="other-details-heading"><h3 id="other-details-title">“其他”包含什么？</h3><button id="filter-other" class="button button-secondary" type="button">仅看其他结果 ↓</button></div>
+              <p>这是未单列卡片的结果合集，不等于全部失败。点击下面的分类查看对应记录；未知状态保留原始代码，不猜测原因。</p>
+              <div class="other-breakdown" id="other-breakdown"></div>
+              <div class="other-filter-row"><label for="other-detail-filter">细分类别</label><select id="other-detail-filter"><option value="all">全部其他类别</option></select></div>
+              <p id="other-count-note" role="status"></p>
+            </section>
+            <div class="device-strip" id="run-device-stats" hidden aria-label="本轮设备实时状态">
+              <div class="device-available"><span><i aria-hidden="true"></i>当前可用</span><strong id="device-available">0</strong></div>
+              <div><span>空闲</span><strong id="device-idle">0</strong></div>
+              <div><span>已注册</span><strong id="device-registered">0</strong></div>
+              <div><span>使用中</span><strong id="device-in-use">0</strong></div>
+              <div><span>注册中</span><strong id="device-registering">0</strong></div>
             </div>
             <div class="phase-strip"><span id="phase-label">等待启动</span><span id="proxy-count">代理池 0 个 · 获取 0 次</span></div>
-            <div class="progress-track" id="progress" role="progressbar" aria-label="任务完成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="progress-success" id="progress-success"></span><span class="progress-failure" id="progress-failure"></span><span class="progress-canceled" id="progress-canceled"></span></div>
+            <div class="progress-track" id="progress" role="progressbar" aria-label="任务结束进度（含取消）" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="progress-success" id="progress-success"></span><span class="progress-failure" id="progress-failure"></span><span class="progress-canceled" id="progress-canceled"></span></div>
             <p class="field-help" id="completion-note">默认仅检查 HTTP 状态，不保证正文完整。</p>
             <div class="execution-footer"><span id="run-summary" role="status" aria-live="polite">配置代理来源后，即可启动任务。</span><button id="cancel-button" class="button button-cancel" type="button" disabled>取消任务</button></div>
+          </section>
+
+          <section class="panel results" aria-labelledby="results-title">
+            <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option><option value="verdict:other">其他结果（按结论）</option></select><button id="download-debug" class="button button-secondary" type="button" disabled aria-describedby="debug-export-note">下载脱敏诊断</button><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
+            <p class="debug-export-note" id="debug-export-note">仅记录本页面打开期间的聚合统计（最多 200 条）；不能补回历史请求/超时阶段，不包含逐账号协议日志或请求原文，不改变超时、换 IP 或重试策略。</p>
+            <div class="table-scroll"><table><thead><tr><th scope="col" id="col-item">请求</th><th scope="col" id="col-status">状态</th><th scope="col">尝试</th><th scope="col">HTTP</th><th scope="col" id="col-duration">耗时</th><th scope="col" id="col-resource">代理端点</th><th scope="col">错误 / 说明</th></tr></thead><tbody id="task-body"></tbody></table><div class="empty-state" id="empty-state"><div class="empty-icon" aria-hidden="true"><span></span><span></span><span></span></div><h3>等待第一次运行</h3><p>填写代理来源并开始执行，真实请求会出现在这里。</p></div></div>
+            <div class="pagination"><span id="page-description">每页 50 条</span><div><button id="previous-page" class="page-button" type="button" disabled aria-label="上一页">上一页</button><span id="page-number">0 / 0</span><button id="next-page" class="page-button" type="button" disabled aria-label="下一页">下一页</button></div></div>
           </section>
 
           <section class="panel resource-panel" aria-labelledby="resource-title">
@@ -67,13 +103,9 @@
         </div>
       </div>
 
-      <section class="panel results" aria-labelledby="results-title">
-        <div class="results-heading"><div><div class="title-line"><h2 id="results-title">请求明细</h2><span class="result-count" id="result-count">0 条</span></div><p id="run-id">尚无运行记录 · 任务仅保留在当前服务进程中</p></div><div class="table-controls"><label for="status-filter" class="visually-hidden">筛选任务状态</label><select id="status-filter"><option value="all">全部状态</option><option value="active">执行中</option><option value="queued">排队中</option><option value="succeeded">成功</option><option value="failed">失败</option><option value="canceled">已取消</option></select><button id="refresh-button" class="button button-secondary" type="button" disabled aria-label="刷新当前任务">刷新</button></div></div>
-        <div class="table-scroll"><table><thead><tr><th scope="col">请求</th><th scope="col">状态</th><th scope="col">尝试</th><th scope="col">HTTP</th><th scope="col">耗时</th><th scope="col">代理端点</th><th scope="col">错误 / 说明</th></tr></thead><tbody id="task-body"></tbody></table><div class="empty-state" id="empty-state"><div class="empty-icon" aria-hidden="true"><span></span><span></span><span></span></div><h3>等待第一次运行</h3><p>填写代理来源并开始执行，真实请求会出现在这里。</p></div></div>
-        <div class="pagination"><span id="page-description">每页 50 条</span><div><button id="previous-page" class="page-button" type="button" disabled aria-label="上一页">上一页</button><span id="page-number">0 / 0</span><button id="next-page" class="page-button" type="button" disabled aria-label="下一页">下一页</button></div></div>
-      </section>
+
     </main>
-    <footer class="footer"><span>ProxyFlow <span class="footer-separator">/</span> Go 并发请求工作台</span><span>真实链路 · 实时状态 · 可追踪结果</span></footer>
+    <footer class="footer"><span>GSA 校验控制台 <span class="footer-separator">/</span> 本地运行</span><span>设备持久化 · 有界并发 · 结果可追踪</span></footer>
   </div>
 </body>
 </html>

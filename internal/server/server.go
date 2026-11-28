@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"embed"
+	"path/filepath"
 	"sync"
 )
 
@@ -10,14 +11,27 @@ import (
 var assets embed.FS
 
 type Server struct {
-	cfg      Config
-	mu       sync.Mutex
-	runs     map[string]*Run
-	order    []string
-	stopping bool
+	cfg                Config
+	settingsMu         sync.RWMutex
+	savedProxyAPIURL   string
+	proxySettingsError string
+	mu                 sync.Mutex
+	runs               map[string]*Run
+	order              []string
+	stopping           bool
 }
 
-func New(cfg Config) *Server { return &Server{cfg: cfg, runs: make(map[string]*Run)} }
+func New(cfg Config) *Server {
+	if cfg.DeviceRoot == "" {
+		cfg.DeviceRoot = filepath.Join("data", "verification-devices")
+	}
+	if absolute, err := filepath.Abs(cfg.DeviceRoot); err == nil {
+		cfg.DeviceRoot = absolute
+	}
+	s := &Server{cfg: cfg, runs: make(map[string]*Run)}
+	s.loadProxySettings()
+	return s
+}
 
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()

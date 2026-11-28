@@ -2,6 +2,7 @@ package server
 
 import (
 	"concurrentgo/internal/hostlimits"
+	"concurrentgo/internal/verifier"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,8 +19,13 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, map[string]any{"ok": true}) })
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, 200, map[string]any{"max_concurrency": MaxConcurrency, "max_total": MaxTotal, "default_target_url": DefaultTarget, "proxy_configured": s.cfg.ProxyAPIURL != "", "fd_limits": hostlimits.Read(), "default_proxy_ttl_seconds": 60, "default_response_mode": DefaultResponseMode})
+		configured, saved, settingsError := s.proxySettingsStatus()
+		respond(w, 200, map[string]any{"max_concurrency": MaxConcurrency, "max_total": MaxTotal, "default_target_url": DefaultTarget, "proxy_configured": configured, "proxy_saved": saved, "proxy_settings_error": settingsError, "verifier_available": true, "verifier_runtime": "go", "fd_limits": hostlimits.Read(), "default_proxy_ttl_seconds": 60, "default_response_mode": DefaultResponseMode})
 	})
+	mux.HandleFunc("PUT /api/settings/proxy", s.putProxySettings)
+	mux.HandleFunc("DELETE /api/settings/proxy", s.deleteProxySettings)
+	mux.HandleFunc("GET /api/devices", s.devices)
+	mux.HandleFunc("DELETE /api/devices", s.clearDevices)
 	mux.HandleFunc("POST /api/runs", s.create)
 	mux.HandleFunc("GET /api/runs/{id}", s.get)
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancel)
@@ -45,6 +51,55 @@ func (s *Server) Handler() http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 }
+
+func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.order) - 1; i >= 0; i-- {
+		if run := s.runs[s.order[i]]; run != nil {
+			select {
+			case <-run.done:
+				continue
+			default:
+			}
+			v := run.snapshot()
+			if v.Mode == AccountVerificationMode {
+				respond(w, 200, map[string]any{"available": v.DeviceAvailable, "idle": v.DeviceIdle, "registered": v.DeviceRegistered, "in_use": v.DeviceInUse, "registering": v.DeviceRegistering, "retired": v.DeviceRetired, "register_errors": v.RegisterErrors, "source": "active_run"})
+				return
+			}
+		}
+	}
+	v, err := verifier.Inspect(verifier.Config{Root: s.cfg.DeviceRoot, Origin: verifier.DefaultOrigin})
+	if err != nil {
+		respond(w, 500, map[string]string{"error": "无法读取设备库存"})
+		return
+	}
+	respond(w, 200, map[string]any{"available": v.Available, "idle": v.Idle, "registered": v.Registered, "in_use": 0, "registering": 0, "retired": v.Retired, "register_errors": 0, "source": "persistent_store"})
+}
+
+func (s *Server) clearDevices(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		respond(w, 503, map[string]string{"error": "服务正在退出"})
+		return
+	}
+	for _, run := range s.runs {
+		select {
+		case <-run.done:
+			continue
+		default:
+			respond(w, 409, map[string]string{"error": "已有任务运行中，无法清空设备"})
+			return
+		}
+	}
+	before, err := verifier.ClearPersistentDevices(verifier.Config{Root: s.cfg.DeviceRoot, Origin: verifier.DefaultOrigin})
+	if err != nil {
+		respond(w, 500, map[string]string{"error": "无法清空设备库存"})
+		return
+	}
+	respond(w, 200, map[string]any{"cleared": before.Registered, "available": 0, "idle": 0, "registered": 0, "in_use": 0, "registering": 0, "retired": 0, "register_errors": 0, "source": "persistent_store"})
+}
 func respond(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -68,7 +123,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req Request
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 24<<20))
 	d.DisallowUnknownFields()
 	if e := d.Decode(&req); e != nil {
 		respond(w, 400, map[string]string{"error": "请求 JSON 无效或过大"})
@@ -76,6 +131,60 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	if e := d.Decode(new(any)); e != io.EOF {
 		respond(w, 400, map[string]string{"error": "只允许一个 JSON 对象"})
+		return
+	}
+	if req.Mode == "" {
+		req.Mode = ProxyTestMode
+	}
+	if req.Mode != ProxyTestMode && req.Mode != AccountVerificationMode {
+		respond(w, 400, map[string]string{"error": "mode 必须为 proxy_test 或 account_verification"})
+		return
+	}
+	if req.ProxyAPIURL == "" {
+		req.ProxyAPIURL = s.proxySource()
+	}
+	if req.Mode == AccountVerificationMode {
+		accounts, labels, err := validateAccounts(req.Accounts)
+		if err != nil {
+			respond(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		req.Accounts = accounts
+		req.Total = len(accounts)
+		if req.Concurrency == 0 {
+			req.Concurrency = min(100, req.Total)
+		}
+		if req.TimeoutSeconds == 0 {
+			req.TimeoutSeconds = 10
+		}
+		if req.MaxAttempts == 0 {
+			req.MaxAttempts = 3
+		}
+		if req.HeaderMaxUses == 0 {
+			req.HeaderMaxUses = 100
+		}
+		if req.ProxyTTLSeconds == 0 {
+			req.ProxyTTLSeconds = 60
+		}
+		if req.Concurrency < 1 || req.Concurrency > MaxConcurrency || req.TimeoutSeconds < 1 || req.TimeoutSeconds > 120 || req.MaxAttempts < 1 || req.MaxAttempts > 5 || req.DeviceMaxUses < 0 || req.DeviceMaxUses > 100000 || req.HeaderMaxUses < 1 || req.HeaderMaxUses > 100000 || req.ProxyTTLSeconds < 1 || req.ProxyTTLSeconds > 3600 || req.RegisterWorkers < 0 || req.RegisterWorkers > req.Concurrency {
+			respond(w, 400, map[string]string{"error": "accounts 至少 1 条且不设条数上限；concurrency 1..4000，实际并发自动取设置值与账号数的较小值；timeout_seconds 1..120；max_attempts 1..5；device_max_uses 0..100000；header_max_uses 1..100000；proxy_ttl_seconds 1..3600；register_workers 0..concurrency"})
+			return
+		}
+		req.Concurrency = min(req.Concurrency, req.Total)
+		if req.RegisterWorkers > req.Concurrency {
+			req.RegisterWorkers = req.Concurrency
+		}
+		if !validURL(req.ProxyAPIURL, "http", "https") {
+			respond(w, 400, map[string]string{"error": "账号验证模式需要有效的 HTTP(S) 代理领取接口"})
+			return
+		}
+		if err := hostlimits.Check(req.Concurrency); err != nil {
+			respond(w, 503, map[string]string{"error": err.Error()})
+			return
+		}
+		req.deviceRoot = s.cfg.DeviceRoot
+		req.verificationMock = s.cfg.VerificationMock
+		s.createRun(w, req, labels)
 		return
 	}
 	if req.Total == 0 {
@@ -99,9 +208,6 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TargetURL == "" {
 		req.TargetURL = DefaultTarget
-	}
-	if req.ProxyAPIURL == "" {
-		req.ProxyAPIURL = s.cfg.ProxyAPIURL
 	}
 	if req.ProxyTTLSeconds == 0 {
 		req.ProxyTTLSeconds = 60
@@ -138,6 +244,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		respond(w, 503, map[string]string{"error": err.Error()})
 		return
 	}
+	s.createRun(w, req, nil)
+}
+
+func (s *Server) createRun(w http.ResponseWriter, req Request, accountLabels []string) {
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
@@ -160,9 +270,19 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &Run{state: Snapshot{NetworkDiagnostics: req.NetworkDiagnostics, ResponseMode: req.ResponseMode, ID: hex.EncodeToString(b), Status: "running", Phase: "prefetching", Total: req.Total, Concurrency: req.Concurrency, StartedAt: time.Now(), Tasks: make([]Task, req.Total)}, cancel: cancel, done: make(chan struct{})}
+	phase := "prefetching"
+	if req.Mode == AccountVerificationMode {
+		phase = "registering_devices"
+	}
+	run := &Run{state: Snapshot{Mode: req.Mode, VerificationStatus: make(map[string]int), NetworkDiagnostics: req.NetworkDiagnostics, ResponseMode: req.ResponseMode, ID: hex.EncodeToString(b), Status: "running", Phase: phase, Total: req.Total, Concurrency: req.Concurrency, StartedAt: time.Now(), Tasks: make([]Task, req.Total)}, cancel: cancel, done: make(chan struct{}), verificationQueue: make(map[string][]int)}
 	for i := range run.state.Tasks {
-		run.state.Tasks[i] = Task{ID: i + 1, Status: "queued", UpdatedAt: time.Now()}
+		task := Task{ID: i + 1, Status: "queued", UpdatedAt: time.Now()}
+		if i < len(accountLabels) {
+			task.Account = accountLabels[i]
+			key := accountKey(req.Accounts[i])
+			run.verificationQueue[key] = append(run.verificationQueue[key], i)
+		}
+		run.state.Tasks[i] = task
 	}
 	s.runs[run.state.ID] = run
 	s.order = append(s.order, run.state.ID)

@@ -8,10 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"concurrentgo/internal/verifier"
 )
 
 func request(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
@@ -33,7 +37,7 @@ func awaitRun(t *testing.T, s *Server, id string) Snapshot {
 	return r.snapshot()
 }
 func TestValidationAndSameOrigin(t *testing.T) {
-	s := New(Config{})
+	s := New(Config{ProxySettingsPath: filepath.Join(t.TempDir(), "proxy-source.json")})
 	h := s.Handler()
 	cases := []string{`{}`, `{"proxy_api_url":"ftp://example.com"}`, `{"proxy_api_url":"socks5://localhost:1080","total":1000,"concurrency":2001}`, `{"proxy_api_url":"socks5://localhost:1080","target_url":"https://u:p@example.com/"}`, `{} {}`}
 	for _, v := range cases {
@@ -105,6 +109,78 @@ func TestCancelPrefetchAndShutdown(t *testing.T) {
 	if w := request(t, s.Handler(), "POST", "/api/runs", body); w.Code != 503 {
 		t.Fatal("accepted run after shutdown")
 	}
+}
+func TestCancelAccountVerificationDuringProxyFetch(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer provider.Close()
+	s := New(Config{DeviceRoot: t.TempDir(), VerificationMock: true})
+	body := fmt.Sprintf(`{"mode":"account_verification","proxy_api_url":%q,"accounts":["a@example.test----secret","b@example.test----secret"],"concurrency":2}`, provider.URL)
+	w := request(t, s.Handler(), "POST", "/api/runs", body)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create=%d %s", w.Code, w.Body.String())
+	}
+	var initial Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("provider was not entered")
+	}
+	started := time.Now()
+	if canceled := request(t, s.Handler(), "POST", "/api/runs/"+initial.ID+"/cancel", ""); canceled.Code != http.StatusAccepted {
+		t.Fatalf("cancel=%d", canceled.Code)
+	}
+	final := awaitRun(t, s, initial.ID)
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("cancel took %v", elapsed)
+	}
+	if final.Status != "canceled" || final.Completed != 2 || final.Canceled != 2 || final.Active != 0 {
+		t.Fatalf("final=%+v", final)
+	}
+	t.Logf("cancel behavior elapsed=%s status=%s completed=%d canceled=%d active=%d", time.Since(started), final.Status, final.Completed, final.Canceled, final.Active)
+}
+func TestDeviceInventoryAvailableBeforeRun(t *testing.T) {
+	root := t.TempDir()
+	pool, err := verifier.NewPool(verifier.Config{Root: root, Capacity: 2, Mock: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases := make([]*verifier.Lease, 0, 2)
+	for i := 0; i < 2; i++ {
+		lease, err := pool.Acquire(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leases = append(leases, lease)
+	}
+	for _, lease := range leases {
+		lease.Close()
+	}
+	s := New(Config{DeviceRoot: root, VerificationMock: true})
+	w := request(t, s.Handler(), "GET", "/api/devices", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var inventory struct {
+		Available, Idle, Registered, InUse, Registering int
+		Source                                          string
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &inventory); err != nil {
+		t.Fatal(err)
+	}
+	if inventory.Available != 2 || inventory.Idle != 2 || inventory.Registered != 2 || inventory.InUse != 0 || inventory.Registering != 0 || inventory.Source != "persistent_store" {
+		t.Fatalf("inventory=%+v", inventory)
+	}
+	t.Logf("configuration inventory available=%d idle=%d registered=%d source=%s", inventory.Available, inventory.Idle, inventory.Registered, inventory.Source)
 }
 func TestSnapshotOwnsSlices(t *testing.T) {
 	r := &Run{state: Snapshot{Tasks: []Task{{Attempts: []Attempt{{Attempt: 1}}}}}}
@@ -297,5 +373,56 @@ func TestNetworkDiagnosticsSnapshotFlag(t *testing.T) {
 				t.Fatalf("published diagnostic flag: %s", get.Body.String())
 			}
 		})
+	}
+}
+
+func TestAccountVerificationUsesPureGoWithoutExposingPasswords(t *testing.T) {
+	temp := t.TempDir()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "127.0.0.1:1\n") }))
+	defer provider.Close()
+	s := New(Config{DeviceRoot: temp + "/devices", VerificationMock: true})
+	payload := fmt.Sprintf(`{"mode":"account_verification","proxy_api_url":%q,"accounts":["alpha@example.test----PRIVATE-PASSWORD"],"concurrency":1,"timeout_seconds":1,"max_attempts":1,"device_max_uses":100}`, provider.URL)
+	w := request(t, s.Handler(), "POST", "/api/runs", payload)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
+	}
+	var initial Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	final := awaitRun(t, s, initial.ID)
+	if final.Mode != AccountVerificationMode || final.Completed != 1 || final.Succeeded != 1 || final.Failed != 0 {
+		t.Fatalf("unexpected final snapshot: %+v", final)
+	}
+	if final.DeviceAvailable != 1 || final.DeviceIdle != 1 || final.DeviceRegistered != 1 || final.DeviceInUse != 0 || final.DeviceRegistering != 0 {
+		t.Fatalf("wrong device semantics: available=%d idle=%d registered=%d in_use=%d registering=%d", final.DeviceAvailable, final.DeviceIdle, final.DeviceRegistered, final.DeviceInUse, final.DeviceRegistering)
+	}
+	if got := final.Tasks[0]; got.Account != "alpha@example.test" || got.VerificationStatus != "valid" || got.HTTPStatus != 200 {
+		t.Fatalf("unexpected task: %+v", got)
+	}
+	encoded, _ := json.Marshal(final)
+	if strings.Contains(string(encoded), "PRIVATE-PASSWORD") {
+		t.Fatal("password leaked into snapshot")
+	}
+	persisted, err := os.ReadFile(final.ResultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(persisted), "PRIVATE-PASSWORD") || !strings.Contains(string(persisted), "alpha@example.test") {
+		t.Fatalf("invalid persisted result: %s", persisted)
+	}
+	t.Logf("behavior completed=%d valid=%d device_available=%d device_idle=%d device_registered=%d device_in_use=%d device_registering=%d result_file=%s", final.Completed, final.VerificationStatus["valid"], final.DeviceAvailable, final.DeviceIdle, final.DeviceRegistered, final.DeviceInUse, final.DeviceRegistering, final.ResultFile)
+}
+
+func TestAccountVerificationValidation(t *testing.T) {
+	s := New(Config{DeviceRoot: t.TempDir() + "/devices", VerificationMock: true})
+	for _, payload := range []string{
+		`{"mode":"account_verification","proxy_api_url":"https://proxy.example.test","accounts":[]}`,
+		`{"mode":"account_verification","proxy_api_url":"https://proxy.example.test","accounts":["missing-delimiter"]}`,
+		`{"mode":"account_verification","proxy_api_url":"socks5://127.0.0.1:1080","accounts":["a----b"]}`,
+	} {
+		if w := request(t, s.Handler(), "POST", "/api/runs", payload); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid payload accepted: status=%d body=%s", w.Code, w.Body.String())
+		}
 	}
 }
